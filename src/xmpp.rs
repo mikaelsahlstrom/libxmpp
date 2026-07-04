@@ -1,19 +1,24 @@
 use tokio::sync::mpsc;
-use std::collections::{HashMap, HashSet};
+use std::collections::{ HashMap, HashSet };
 
 use crate::PendingIqs;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{XmppEvent, RoomMember, LocalDiscoState, SharedWriter};
+use crate::{ XmppEvent, RoomMember, LocalDiscoState, SharedWriter, SharedSmState };
 use crate::error::XmppError;
 use crate::tcp_stream::Tcp;
 use crate::stanza;
 use crate::stanza::Stanza;
 use crate::xml_framer::XmlFramer;
 
-pub async fn setup_connection(event_tx: &mpsc::Sender<XmppEvent>, jid: &str, password: &str) -> Result<(String, Tcp), XmppError>
+/// Establish and negotiate an XMPP session: TCP, STARTTLS, SASL, resource
+/// binding and — when the server offers it — XEP-0198 stream management.
+///
+/// The returned `bool` reports whether stream management was successfully
+/// enabled, so the caller can start counting stanzas in both directions.
+pub async fn setup_connection(event_tx: &mpsc::Sender<XmppEvent>, jid: &str, password: &str) -> Result<(String, Tcp, bool), XmppError>
 {
     let (username, domain) = parse_jid(jid)?;
 
@@ -96,7 +101,54 @@ pub async fn setup_connection(event_tx: &mpsc::Sender<XmppEvent>, jid: &str, pas
 
     log::info!("Bound JID: {}", bound_jid);
 
-    return Ok((bound_jid, tcp));
+    // XEP-0198 stream management. Enabled once the resource is bound, so the
+    // server counts our stanzas (and we count its) from this point on. Requested
+    // only when advertised; a refusal is non-fatal and simply leaves it off.
+    let sm_enabled = if features.sm.is_some()
+    {
+        enable_stream_management(&mut tcp, &mut framer).await?
+    }
+    else
+    {
+        false
+    };
+
+    return Ok((bound_jid, tcp, sm_enabled));
+}
+
+/// Ask the server to enable XEP-0198 stream management and report whether it
+/// agreed.
+///
+/// Sends `<enable/>` and inspects the reply: `<enabled/>` turns management on,
+/// while a `<failed/>` (or anything else) leaves it off. A refusal is not an
+/// error — the session is fully usable without stream management.
+async fn enable_stream_management(tcp: &mut Tcp, framer: &mut XmlFramer) -> Result<bool, XmppError>
+{
+    log::debug!("Requesting stream management (XEP-0198)...");
+
+    tcp.send(&stanza::sm::Enable.as_bytes()).await?;
+    let frame = read_frame(tcp, framer).await?;
+
+    // Distinguish `<enabled/>` from `<failed/>` by the element name rather than
+    // by deserializing, since a `<failed/>` would parse into the same optional
+    // fields and be mistaken for success.
+    match peek_root(&frame)
+    {
+        Some((root, _, _)) if root == "enabled" =>
+        {
+            match stanza::sm::Enabled::from_xml(&frame)
+            {
+                Ok(enabled) => log::debug!("Stream management enabled: {:?}", enabled),
+                Err(_) => log::debug!("Stream management enabled"),
+            }
+            return Ok(true);
+        }
+        _ =>
+        {
+            log::warn!("Server declined stream management: {}", frame);
+            return Ok(false);
+        }
+    }
 }
 
 pub fn parse_jid(jid: &str) -> Result<(&str, &str), XmppError>
@@ -310,6 +362,26 @@ fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>)>
     }
 }
 
+/// Write an outgoing **stanza** through the shared writer, counting it toward
+/// XEP-0198 stream management when enabled.
+///
+/// The count is bumped while the writer lock is held, so the outbound counter
+/// advances in the exact order stanzas hit the wire even when the owning client
+/// and the reader task (auto-replying to IQs) write concurrently. Only real
+/// stanzas (`message`/`presence`/`iq`) go through here; stream-management
+/// control elements (`<r/>`, `<a/>`) are written directly and never counted.
+pub(crate) async fn write_stanza(writer: &SharedWriter, sm: &SharedSmState, bytes: &[u8]) -> Result<(), XmppError>
+{
+    let mut w = writer.lock().await;
+    w.write(bytes).await?;
+    if sm.is_enabled()
+    {
+        sm.record_outbound();
+    }
+
+    return Ok(());
+}
+
 pub async fn process_stanza(
     xml: &str,
     event_tx: &mpsc::Sender<XmppEvent>,
@@ -319,6 +391,7 @@ pub async fn process_stanza(
     pending_iqs: &PendingIqs,
     writer: &SharedWriter,
     local_disco: &LocalDiscoState,
+    sm: &SharedSmState,
 )
 {
     let (root, stanza_type, id) = match peek_root(xml)
@@ -326,6 +399,38 @@ pub async fn process_stanza(
         Some(v) => v,
         None => return,
     };
+
+    // XEP-0198 control elements are not stanzas: handle them without counting or
+    // routing, then stop. `<r/>` must be answered with our handled-stanza count;
+    // `<a/>` reports how many of our stanzas the server has handled.
+    match root.as_str()
+    {
+        "r" =>
+        {
+            let ack = stanza::sm::Ack::new(sm.inbound_count());
+            if let Err(e) = writer.lock().await.write(&ack.as_bytes()).await
+            {
+                log::warn!("Failed to answer stream-management <r/>: {}", e);
+            }
+            return;
+        }
+        "a" =>
+        {
+            match stanza::sm::Ack::from_xml(xml)
+            {
+                Ok(ack) => sm.record_ack(ack.h()),
+                Err(e) => log::warn!("Failed to parse stream-management <a/>: {}", e),
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // Count every stanza we handle so the server's next `<r/>` can be answered.
+    if sm.is_enabled() && matches!(root.as_str(), "message" | "presence" | "iq")
+    {
+        sm.record_inbound();
+    }
 
     match (root.as_str(), stanza_type.as_deref())
     {
@@ -362,7 +467,7 @@ pub async fn process_stanza(
         {
             // Another entity is querying us; answer the ones we understand
             // (XEP-0030 service discovery). Unhandled gets are ignored.
-            process_iq_get(xml, writer, local_disco).await;
+            process_iq_get(xml, writer, local_disco, sm).await;
         }
         _ => {}
     }
@@ -374,6 +479,7 @@ async fn process_iq_get(
     xml: &str,
     writer: &SharedWriter,
     local_disco: &LocalDiscoState,
+    sm: &SharedSmState,
 )
 {
     let response_xml = match build_iq_get_reply(xml, local_disco)
@@ -382,7 +488,9 @@ async fn process_iq_get(
         None => return,
     };
 
-    if let Err(e) = writer.lock().await.write(response_xml.as_bytes()).await
+    // The reply is an `<iq type='result'>`, a counted stanza under stream
+    // management, so route it through `write_stanza`.
+    if let Err(e) = write_stanza(writer, sm, response_xml.as_bytes()).await
     {
         log::warn!("Failed to reply to incoming iq get: {}", e);
     }
@@ -721,6 +829,13 @@ mod tests
         return (writer, server);
     }
 
+    /// A fresh, disabled stream-management state for tests that do not exercise
+    /// XEP-0198.
+    fn disabled_sm() -> SharedSmState
+    {
+        return std::sync::Arc::new(crate::SmState::new());
+    }
+
     #[tokio::test]
     async fn iq_result_wakes_pending_caller()
     {
@@ -745,6 +860,7 @@ mod tests
             &pending_iqs,
             &writer,
             &local_disco,
+            &disabled_sm(),
         ).await;
 
         // The caller receives the raw reply stanza so it can parse any payload.
@@ -776,6 +892,7 @@ mod tests
             &pending_iqs,
             &writer,
             &local_disco,
+            &disabled_sm(),
         ).await;
 
         let mut buf = vec![0u8; 4096];
@@ -812,6 +929,7 @@ mod tests
             &pending_iqs,
             &writer,
             &local_disco,
+            &disabled_sm(),
         ).await;
 
         let mut buf = vec![0u8; 4096];
@@ -846,11 +964,99 @@ mod tests
             &pending_iqs,
             &writer,
             &local_disco,
+            &disabled_sm(),
         ).await;
 
         // No reply is sent, so a short read times out instead of returning data.
         let mut buf = vec![0u8; 64];
         let result = tokio::time::timeout(std::time::Duration::from_millis(100), server.read(&mut buf)).await;
         assert!(result.is_err(), "expected no response, but socket had data");
+    }
+
+    /// Drive `process_stanza` for a single frame with default state, returning
+    /// the shared stream-management state it acted on so a test can inspect the
+    /// counters.
+    async fn process_with_sm(sm: &SharedSmState, writer: &SharedWriter, xml: &str)
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+
+        process_stanza(
+            xml,
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            writer,
+            &local_disco,
+            sm,
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn handled_stanzas_are_counted_when_sm_enabled()
+    {
+        let sm = disabled_sm();
+        sm.enable();
+        let (writer, _server) = loopback_writer().await;
+
+        process_with_sm(&sm, &writer, "<presence from='a@b'/>").await;
+        process_with_sm(&sm, &writer, "<message type='chat' from='a@b'><body>hi</body></message>").await;
+        process_with_sm(&sm, &writer, "<iq type='result' id='x'/>").await;
+
+        assert_eq!(sm.inbound_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn stanzas_are_not_counted_when_sm_disabled()
+    {
+        let sm = disabled_sm();
+        let (writer, _server) = loopback_writer().await;
+
+        process_with_sm(&sm, &writer, "<presence from='a@b'/>").await;
+
+        assert_eq!(sm.inbound_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ack_request_is_answered_with_handled_count()
+    {
+        use tokio::io::AsyncReadExt;
+
+        let sm = disabled_sm();
+        sm.enable();
+        let (writer, mut server) = loopback_writer().await;
+
+        // Handle two stanzas, then answer the server's <r/> with <a h='2'/>.
+        process_with_sm(&sm, &writer, "<presence from='a@b'/>").await;
+        process_with_sm(&sm, &writer, "<presence from='c@d'/>").await;
+        process_with_sm(&sm, &writer, "<r xmlns='urn:xmpp:sm:3'/>").await;
+
+        let mut buf = vec![0u8; 128];
+        let n = server.read(&mut buf).await.unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+
+        assert_eq!(response, "<a xmlns='urn:xmpp:sm:3' h='2'/>");
+        // The <r/> itself is a control element and is not counted as a stanza.
+        assert_eq!(sm.inbound_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn incoming_ack_updates_last_ack()
+    {
+        let sm = disabled_sm();
+        sm.enable();
+        let (writer, _server) = loopback_writer().await;
+
+        process_with_sm(&sm, &writer, "<a xmlns='urn:xmpp:sm:3' h='5'/>").await;
+
+        assert_eq!(sm.last_ack(), 5);
+        // An <a/> is a control element, not a counted stanza.
+        assert_eq!(sm.inbound_count(), 0);
     }
 }

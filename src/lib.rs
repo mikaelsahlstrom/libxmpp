@@ -5,9 +5,12 @@
 //! sending and receiving group messages, exchanging one-to-one chat
 //! messages, sending XEP-0199 pings to keep the connection alive or
 //! probe whether it is still usable (and answering pings from others),
-//! and performing XEP-0030 service discovery to learn the identities,
+//! performing XEP-0030 service discovery to learn the identities,
 //! features, and hosted items of remote entities as well as answering
-//! such queries from others. Server events are delivered as
+//! such queries from others, and negotiating XEP-0198 stream management
+//! to acknowledge stanzas in both directions (answering the server's
+//! acknowledgement requests and confirming delivery of sent stanzas via
+//! [`XmppClient::request_ack`]). Server events are delivered as
 //! [`XmppEvent`] values on an [`mpsc::Receiver`] returned from
 //! [`XmppClient::new`].
 //!
@@ -47,8 +50,9 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use std::sync::{Arc, Mutex};
-use std::collections::{HashMap, HashSet};
+use std::sync::{ Arc, Mutex };
+use std::sync::atomic::{ AtomicBool, AtomicU32, Ordering };
+use std::collections::{ HashMap, HashSet };
 use std::time::Duration;
 
 mod error;
@@ -251,6 +255,109 @@ pub(crate) type LocalDiscoState = Arc<Mutex<LocalDisco>>;
 /// through it, so it is guarded by an async [`tokio::sync::Mutex`].
 pub(crate) type SharedWriter = Arc<tokio::sync::Mutex<tcp_stream::TcpWriter>>;
 
+/// Shared [XEP-0198](https://xmpp.org/extensions/xep-0198.html) stream-management
+/// state.
+///
+/// Created disabled and flipped on by [`enable`](Self::enable) once the server
+/// confirms with `<enabled/>`. Once enabled, the reader task counts every
+/// inbound stanza it handles ([`record_inbound`](Self::record_inbound)) so it
+/// can answer the server's `<r/>` acknowledgement requests, and every outbound
+/// stanza is counted ([`record_outbound`](Self::record_outbound)) so a caller
+/// can tell how many of its stanzas the server has acknowledged in an incoming
+/// `<a h='N'/>`. All counters are 32-bit and wrap at 2^32, matching the `h`
+/// value defined by the XEP.
+///
+/// The counters are plain atomics rather than a lock because each update is a
+/// single fetch-add or store; `acked` is notified whenever a server ack lands so
+/// [`XmppClient::request_ack`] can wake.
+pub(crate) struct SmState
+{
+    enabled: AtomicBool,
+    inbound: AtomicU32,
+    outbound: AtomicU32,
+    last_ack: AtomicU32,
+    /// Notified on every incoming `<a/>`, waking any [`XmppClient::request_ack`]
+    /// awaiting confirmation.
+    pub(crate) acked: Notify,
+}
+
+impl SmState
+{
+    pub(crate) fn new() -> Self
+    {
+        return Self
+        {
+            enabled: AtomicBool::new(false),
+            inbound: AtomicU32::new(0),
+            outbound: AtomicU32::new(0),
+            last_ack: AtomicU32::new(0),
+            acked: Notify::new(),
+        };
+    }
+
+    pub(crate) fn enable(&self)
+    {
+        self.enabled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool
+    {
+        return self.enabled.load(Ordering::SeqCst);
+    }
+
+    /// Count one handled inbound stanza.
+    pub(crate) fn record_inbound(&self)
+    {
+        self.inbound.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The number of inbound stanzas handled so far, as reported in our `<a/>`.
+    pub(crate) fn inbound_count(&self) -> u32
+    {
+        return self.inbound.load(Ordering::SeqCst);
+    }
+
+    /// Count one outbound stanza put on the wire.
+    pub(crate) fn record_outbound(&self)
+    {
+        self.outbound.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The number of outbound stanzas we have sent so far.
+    pub(crate) fn outbound_count(&self) -> u32
+    {
+        return self.outbound.load(Ordering::SeqCst);
+    }
+
+    /// Record the `h` from an incoming `<a/>` and wake any ack waiter.
+    pub(crate) fn record_ack(&self, h: u32)
+    {
+        self.last_ack.store(h, Ordering::SeqCst);
+        self.acked.notify_waiters();
+    }
+
+    /// The highest stanza count the server has acknowledged.
+    pub(crate) fn last_ack(&self) -> u32
+    {
+        return self.last_ack.load(Ordering::SeqCst);
+    }
+}
+
+/// Shared handle to the connection's [`SmState`]. Cloned into the reader task so
+/// it can count inbound stanzas and answer `<r/>` acknowledgement requests.
+pub(crate) type SharedSmState = Arc<SmState>;
+
+/// Returns `true` once `acked` (the count the server has acknowledged) has
+/// reached `target` (the outbound count at the time `<r/>` was sent), accounting
+/// for the 32-bit wraparound of the stream-management counter.
+fn ack_reached(acked: u32, target: u32) -> bool
+{
+    // Treat `acked` as having reached `target` when it is equal to or ahead of
+    // it in modular arithmetic: the forward distance from `target` to `acked` is
+    // in the near half of the 32-bit space.
+    return acked.wrapping_sub(target) <= u32::MAX / 2;
+}
+
 /// An asynchronous XMPP client.
 ///
 /// An `XmppClient` owns the TCP/TLS connection, the background reader
@@ -267,6 +374,7 @@ pub struct XmppClient
     pending_iqs: PendingIqs,
     next_iq_id: u64,
     local_disco: LocalDiscoState,
+    sm_state: SharedSmState,
 }
 
 impl XmppClient
@@ -295,15 +403,28 @@ impl XmppClient
     {
         let (event_tx, event_rx) = mpsc::channel(32);
 
-        // Setup TCP connection, TLS, and SASL authentication.
-        let (bound_jid, tcp) = xmpp::setup_connection(&event_tx, jid, password).await?;
+        // Setup TCP connection, TLS, SASL authentication, and (if offered)
+        // XEP-0198 stream management.
+        let (bound_jid, tcp, sm_enabled) = xmpp::setup_connection(&event_tx, jid, password).await?;
 
         // We now have a working xmpp connection, split and spawn reader loop.
         let (mut reader, mut writer) = tcp.split()?;
 
+        // Once management is on, both sides count stanzas from this point;
+        // enable before sending anything so the very first stanza is counted.
+        let sm_state: SharedSmState = Arc::new(SmState::new());
+        if sm_enabled
+        {
+            sm_state.enable();
+        }
+
         // Broadcast initial available presence so the server routes
         // incoming directed messages (e.g. one-to-one chats) to this resource.
         writer.write(b"<presence/>").await?;
+        if sm_state.is_enabled()
+        {
+            sm_state.record_outbound();
+        }
 
         // Share the write half with the reader task so it can auto-reply to
         // incoming IQ queries (e.g. service discovery) without round-tripping
@@ -321,6 +442,8 @@ impl XmppClient
         let local_disco: LocalDiscoState = Arc::new(Mutex::new(LocalDisco::default()));
         let local_disco_loop = local_disco.clone();
 
+        let sm_state_loop = sm_state.clone();
+
         let task = tokio::spawn(async move
         {
             let mut framer = XmlFramer::new_opened();
@@ -334,7 +457,7 @@ impl XmppClient
                 while let Some(stanza_xml) = framer.try_next()
                 {
                     log::debug!("Received stanza: {}", stanza_xml);
-                    xmpp::process_stanza(&stanza_xml, &event_tx_loop, &mut pending_joins, &mut pending_messages, &mut joined_rooms, &pending_iqs_loop, &writer_loop, &local_disco_loop).await;
+                    xmpp::process_stanza(&stanza_xml, &event_tx_loop, &mut pending_joins, &mut pending_messages, &mut joined_rooms, &pending_iqs_loop, &writer_loop, &local_disco_loop, &sm_state_loop).await;
                 }
 
                 // Collect data.
@@ -365,7 +488,7 @@ impl XmppClient
 
         let _ = event_tx.send(XmppEvent::Connected).await;
 
-        return Ok((Self { shutdown, task, writer, bound_jid, pending_iqs, next_iq_id: 0, local_disco }, event_rx));
+        return Ok((Self { shutdown, task, writer, bound_jid, pending_iqs, next_iq_id: 0, local_disco, sm_state }, event_rx));
     }
 
     /// Return the full JID assigned to this session by the server,
@@ -385,7 +508,7 @@ impl XmppClient
     pub async fn join_room(&mut self, room_jid: &str, nick: &str) -> Result<(), XmppError>
     {
         let presence = stanza::muc::MucJoinPresence::new(room_jid.to_string(), nick.to_string());
-        return self.writer.lock().await.write(&presence.as_bytes()).await;
+        return self.send_stanza(&presence.as_bytes()).await;
     }
 
     /// Leave a MUC room previously joined as `nick`.
@@ -395,7 +518,7 @@ impl XmppClient
     pub async fn leave_room(&mut self, room_jid: &str, nick: &str) -> Result<(), XmppError>
     {
         let presence = stanza::muc::MucLeavePresence::new(room_jid.to_string(), nick.to_string());
-        return self.writer.lock().await.write(&presence.as_bytes()).await;
+        return self.send_stanza(&presence.as_bytes()).await;
     }
 
     /// Send a group chat message to a MUC room.
@@ -405,7 +528,7 @@ impl XmppClient
     pub async fn send_room_message(&mut self, room_jid: &str, body: &str) -> Result<(), XmppError>
     {
         let msg = stanza::muc::MucGroupMessage::new(room_jid.to_string(), body.to_string());
-        return self.writer.lock().await.write(&msg.as_bytes()).await;
+        return self.send_stanza(&msg.as_bytes()).await;
     }
 
     /// Send a one-to-one chat message.
@@ -415,7 +538,7 @@ impl XmppClient
     pub async fn send_message(&mut self, to: &str, body: &str) -> Result<(), XmppError>
     {
         let msg = stanza::chat::ChatMessage::new(to.to_string(), body.to_string());
-        return self.writer.lock().await.write(&msg.as_bytes()).await;
+        return self.send_stanza(&msg.as_bytes()).await;
     }
 
     /// Send an [XEP-0199](https://xmpp.org/extensions/xep-0199.html) ping and
@@ -527,6 +650,72 @@ impl XmppClient
         return Ok(items);
     }
 
+    /// Whether [XEP-0198](https://xmpp.org/extensions/xep-0198.html) stream
+    /// management was negotiated for this session.
+    ///
+    /// Stream management is requested automatically during connection whenever
+    /// the server advertises it. When enabled, this client answers the server's
+    /// acknowledgement requests and [`request_ack`](Self::request_ack) can be
+    /// used to confirm delivery of sent stanzas.
+    pub fn is_stream_management_enabled(&self) -> bool
+    {
+        return self.sm_state.is_enabled();
+    }
+
+    /// Request an [XEP-0198](https://xmpp.org/extensions/xep-0198.html) stream
+    /// acknowledgement and wait until the server confirms it has handled every
+    /// stanza sent so far.
+    ///
+    /// This sends `<r/>` and waits for the matching `<a h='N'/>`. Because stream
+    /// management counts stanzas in order, a returned `Ok(())` means the server
+    /// has received and processed all stanzas written before this call — a
+    /// stronger delivery guarantee than a [`ping`](Self::ping), which only
+    /// proves the peer is reachable.
+    ///
+    /// Returns [`XmppError::Protocol`] if stream management was not negotiated
+    /// (check [`is_stream_management_enabled`](Self::is_stream_management_enabled)
+    /// first), or [`XmppError::Timeout`] if no acknowledgement arrives within
+    /// `timeout`.
+    pub async fn request_ack(&mut self, timeout: Duration) -> Result<(), XmppError>
+    {
+        if !self.sm_state.is_enabled()
+        {
+            return Err(XmppError::Protocol("stream management is not enabled".to_string()));
+        }
+
+        // The count the server must reach to have acknowledged everything sent
+        // before this `<r/>` (which is itself a control element and uncounted).
+        let target = self.sm_state.outbound_count();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        self.writer.lock().await.write(&stanza::sm::AckRequest.as_bytes()).await?;
+
+        loop
+        {
+            // Register interest before reading the counter so an ack that lands
+            // between the check and the await is not missed.
+            let notified = self.sm_state.acked.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if ack_reached(self.sm_state.last_ack(), target)
+            {
+                return Ok(());
+            }
+
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero()
+            {
+                return Err(XmppError::Timeout("no stream-management acknowledgement".to_string()));
+            }
+
+            if tokio::time::timeout(remaining, notified).await.is_err()
+            {
+                return Err(XmppError::Timeout("no stream-management acknowledgement".to_string()));
+            }
+        }
+    }
+
     /// Replace the identities and features this client advertises when it
     /// answers an incoming [XEP-0030](https://xmpp.org/extensions/xep-0030.html)
     /// service discovery **info** query.
@@ -573,6 +762,14 @@ impl XmppClient
         return format!("{}_{}", prefix, self.next_iq_id);
     }
 
+    /// Write an outgoing stanza, counting it toward XEP-0198 stream management
+    /// when enabled. All the send methods funnel through here so the outbound
+    /// stanza counter stays consistent with what the server sees.
+    async fn send_stanza(&self, bytes: &[u8]) -> Result<(), XmppError>
+    {
+        return xmpp::write_stanza(&self.writer, &self.sm_state, bytes).await;
+    }
+
     /// Send an IQ `request` already carrying stanza `id`, then wait for the
     /// matching reply and return its raw XML.
     ///
@@ -584,7 +781,7 @@ impl XmppClient
         let (tx, rx) = oneshot::channel();
         self.pending_iqs.lock().unwrap().insert(id.to_string(), tx);
 
-        if let Err(e) = self.writer.lock().await.write(&request.as_bytes()).await
+        if let Err(e) = self.send_stanza(&request.as_bytes()).await
         {
             self.pending_iqs.lock().unwrap().remove(id);
             return Err(e);
@@ -615,5 +812,55 @@ impl XmppClient
         self.shutdown.notify_one();
         let _ = self.task.await;
         self.writer.lock().await.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn sm_state_counts_in_both_directions()
+    {
+        let sm = SmState::new();
+        assert!(!sm.is_enabled());
+
+        sm.enable();
+        assert!(sm.is_enabled());
+
+        sm.record_inbound();
+        sm.record_inbound();
+        assert_eq!(sm.inbound_count(), 2);
+
+        sm.record_outbound();
+        assert_eq!(sm.outbound_count(), 1);
+
+        sm.record_ack(5);
+        assert_eq!(sm.last_ack(), 5);
+    }
+
+    #[test]
+    fn ack_reached_handles_normal_progress()
+    {
+        // The server has reached exactly the target: everything is acknowledged.
+        assert!(ack_reached(5, 5));
+        // Ahead of the target (a later ack) also counts.
+        assert!(ack_reached(6, 5));
+        // Behind the target: not yet acknowledged.
+        assert!(!ack_reached(4, 5));
+    }
+
+    #[test]
+    fn ack_reached_handles_counter_wraparound()
+    {
+        // The 32-bit counter wrapped past 2^32: target just below the wrap, ack
+        // just after it, so the ack is still "ahead" in modular terms.
+        let target = u32::MAX - 1;
+        let acked = 2u32; // wrapped around
+        assert!(ack_reached(acked, target));
+
+        // Not yet reached across the wrap boundary.
+        assert!(!ack_reached(u32::MAX, 2));
     }
 }

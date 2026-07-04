@@ -80,6 +80,8 @@ pub struct StreamFeatures
     pub mechanisms: Option<Mechanisms>,
     #[serde(rename = "bind", default)]
     pub bind: Option<BindFeature>,
+    #[serde(rename = "sm", default)]
+    pub sm: Option<SmFeature>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -87,6 +89,12 @@ pub struct StartTls {}
 
 #[derive(Deserialize, Debug)]
 pub struct BindFeature {}
+
+/// The `<sm xmlns='urn:xmpp:sm:3'/>` stream feature advertising
+/// [XEP-0198](https://xmpp.org/extensions/xep-0198.html) stream management.
+/// Present in the post-authentication features when the server supports it.
+#[derive(Deserialize, Debug)]
+pub struct SmFeature {}
 
 pub struct StartTlsRequest;
 
@@ -148,5 +156,27 @@ mod tests
         let mechanisms = features.mechanisms.unwrap();
         assert_eq!(mechanisms.mechanism.len(), 1);
         assert_eq!(mechanisms.mechanism[0], "SCRAM-SHA-1");
+    }
+
+    #[test]
+    fn parse_sm_feature()
+    {
+        // Post-authentication features advertising resource binding alongside
+        // XEP-0198 stream management.
+        let xml = "<stream:features xmlns:stream='http://etherx.jabber.org/streams'>\
+            <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/>\
+            <sm xmlns='urn:xmpp:sm:3'/></stream:features>";
+        let features = StreamFeatures::from_xml(xml).unwrap();
+        assert!(features.bind.is_some());
+        assert!(features.sm.is_some());
+    }
+
+    #[test]
+    fn parse_features_without_sm()
+    {
+        let xml = "<stream:features xmlns:stream='http://etherx.jabber.org/streams'>\
+            <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>";
+        let features = StreamFeatures::from_xml(xml).unwrap();
+        assert!(features.sm.is_none());
     }
 }
