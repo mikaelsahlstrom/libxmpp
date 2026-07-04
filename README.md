@@ -14,6 +14,9 @@ An async XMPP client library for Rust, built on Tokio.
   automatically answering pings from other entities
 - XEP-0030 service discovery (querying other entities, and automatically
   answering info and items queries from others)
+- XEP-0198 stream management (automatically negotiated when offered by the
+  server, answering the server's acknowledgement requests, and confirming
+  delivery of sent stanzas via `request_ack`)
 
 ## Public API
 
@@ -46,6 +49,8 @@ The crate exposes these top-level items:
 | `set_disco_info(info)` | Replace the identities and features advertised when answering incoming service discovery info queries. |
 | `add_disco_feature(var)` | Advertise an additional feature namespace in replies to service discovery info queries. |
 | `set_disco_items(items)` | Replace the items advertised when answering incoming service discovery items queries. |
+| `is_stream_management_enabled()` | Whether XEP-0198 stream management was negotiated for this session. |
+| `request_ack(timeout)` | Request a stream-management acknowledgement and wait until the server confirms it has handled every stanza sent so far. |
 | `close()` | Shut down the reader task and close the socket. |
 
 Incoming service discovery queries and XEP-0199 pings from other
