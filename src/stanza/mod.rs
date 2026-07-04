@@ -5,6 +5,7 @@ pub mod muc;
 pub mod chat;
 pub mod ping;
 pub mod disco;
+pub mod sm;
 
 pub trait Stanza
 {
