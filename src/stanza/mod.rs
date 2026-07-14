@@ -6,6 +6,7 @@ pub mod chat;
 pub mod ping;
 pub mod disco;
 pub mod sm;
+pub mod caps;
 
 pub trait Stanza
 {

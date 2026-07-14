@@ -17,6 +17,9 @@ An async XMPP client library for Rust, built on Tokio.
 - XEP-0198 stream management (automatically negotiated when offered by the
   server, answering the server's acknowledgement requests, and confirming
   delivery of sent stanzas via `request_ack`)
+- XEP-0115 entity capabilities (advertising the client's disco info as a
+  compact `<c/>` hash in outgoing presence, and surfacing peers' advertised
+  capabilities as `EntityCapabilities` events)
 
 ## Public API
 
@@ -49,6 +52,9 @@ The crate exposes these top-level items:
 | `set_disco_info(info)` | Replace the identities and features advertised when answering incoming service discovery info queries. |
 | `add_disco_feature(var)` | Advertise an additional feature namespace in replies to service discovery info queries. |
 | `set_disco_items(items)` | Replace the items advertised when answering incoming service discovery items queries. |
+| `set_caps_node(node)` | Set the URI advertised as the `node` of the XEP-0115 entity-capabilities element. |
+| `caps_ver()` | The current XEP-0115 verification hash (`ver`) for the advertised capabilities. |
+| `send_presence()` | Broadcast available presence advertising the client's current entity capabilities (re-advertise after changing disco info or the caps node). |
 | `is_stream_management_enabled()` | Whether XEP-0198 stream management was negotiated for this session. |
 | `request_ack(timeout)` | Request a stream-management acknowledgement and wait until the server confirms it has handled every stanza sent so far. |
 | `close()` | Shut down the reader task and close the socket. |
@@ -57,7 +63,14 @@ Incoming service discovery queries and XEP-0199 pings from other
 entities are answered automatically by the background reader task. Disco
 replies use the advertised configuration above; by default a client
 reports a single `client`/`bot` identity and the features it answers
-(the two service-discovery namespaces and `urn:xmpp:ping`).
+(the two service-discovery namespaces, `urn:xmpp:ping`, and the entity
+capabilities namespace).
+
+On connect the client broadcasts available presence carrying an XEP-0115
+`<c/>` element whose `ver` hash is derived from that same disco
+configuration, so peers can cache the client's capabilities without a
+disco round-trip. Peers' own capabilities arrive as `EntityCapabilities`
+events, carrying the `node`/`ver` that can be resolved with `disco_info`.
 
 See the rustdoc on `src/lib.rs` for detailed documentation of each
 item, including the meaning of every `XmppEvent` variant.
