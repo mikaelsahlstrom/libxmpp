@@ -440,6 +440,9 @@ pub async fn process_stanza(
         }
         ("presence", _) =>
         {
+            // Surface any XEP-0115 caps first; the same presence is then handled
+            // for MUC roster/room semantics.
+            process_entity_caps(xml, event_tx).await;
             process_muc_presence(xml, event_tx, pending_joins, pending_messages, joined_rooms).await;
         }
         ("message", Some("chat")) =>
@@ -540,6 +543,40 @@ fn build_iq_get_reply(xml: &str, local_disco: &LocalDiscoState) -> Option<String
     }
 
     return None;
+}
+
+/// Emit an [`XmppEvent::EntityCapabilities`] when an incoming presence carries
+/// an XEP-0115 `<c/>` element.
+///
+/// A presence with no caps element (or no `from` to attribute them to) produces
+/// no event, and this never consumes the presence: MUC handling of the same
+/// stanza runs independently afterwards.
+async fn process_entity_caps(xml: &str, event_tx: &mpsc::Sender<XmppEvent>)
+{
+    let presence = match stanza::caps::PresenceCaps::from_xml(xml)
+    {
+        Ok(p) => p,
+        Err(e) =>
+        {
+            log::warn!("Failed to parse presence for entity caps: {}", e);
+            return;
+        }
+    };
+
+    // Clone the caps fields out before moving `from`, ending the borrow.
+    let (node, ver, hash) = match presence.caps()
+    {
+        Some(caps) => (caps.node.clone(), caps.ver.clone(), caps.hash.clone()),
+        None => return,
+    };
+
+    let from = match presence.from
+    {
+        Some(from) => from,
+        None => return,
+    };
+
+    let _ = event_tx.send(XmppEvent::EntityCapabilities { from, node, ver, hash }).await;
 }
 
 async fn process_presence_error(
@@ -1044,6 +1081,72 @@ mod tests
         assert_eq!(response, "<a xmlns='urn:xmpp:sm:3' h='2'/>");
         // The <r/> itself is a control element and is not counted as a stanza.
         assert_eq!(sm.inbound_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn presence_with_caps_emits_event()
+    {
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let (writer, _server) = loopback_writer().await;
+
+        process_stanza(
+            "<presence from='romeo@montague.lit/orchard'>\
+             <c xmlns='http://jabber.org/protocol/caps' hash='sha-1' \
+             node='http://code.google.com/p/exodus' ver='QgayPKawpkPSDYmwT/WM94uAlu0='/>\
+             </presence>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+        ).await;
+
+        match event_rx.try_recv()
+        {
+            Ok(XmppEvent::EntityCapabilities { from, node, ver, hash }) =>
+            {
+                assert_eq!(from, "romeo@montague.lit/orchard");
+                assert_eq!(node, "http://code.google.com/p/exodus");
+                assert_eq!(ver, "QgayPKawpkPSDYmwT/WM94uAlu0=");
+                assert_eq!(hash.as_deref(), Some("sha-1"));
+            }
+            other => panic!("expected EntityCapabilities event, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_without_caps_emits_no_caps_event()
+    {
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let (writer, _server) = loopback_writer().await;
+
+        // A bare presence with no <c/> must not produce an EntityCapabilities event.
+        process_stanza(
+            "<presence from='a@b/c'/>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+        ).await;
+
+        assert!(matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]

@@ -7,12 +7,14 @@
 //! probe whether it is still usable (and answering pings from others),
 //! performing XEP-0030 service discovery to learn the identities,
 //! features, and hosted items of remote entities as well as answering
-//! such queries from others, and negotiating XEP-0198 stream management
+//! such queries from others, negotiating XEP-0198 stream management
 //! to acknowledge stanzas in both directions (answering the server's
 //! acknowledgement requests and confirming delivery of sent stanzas via
-//! [`XmppClient::request_ack`]). Server events are delivered as
-//! [`XmppEvent`] values on an [`mpsc::Receiver`] returned from
-//! [`XmppClient::new`].
+//! [`XmppClient::request_ack`]), and advertising XEP-0115 entity
+//! capabilities in outgoing presence while surfacing peers' capabilities
+//! as [`XmppEvent::EntityCapabilities`] events. Server events are
+//! delivered as [`XmppEvent`] values on an [`mpsc::Receiver`] returned
+//! from [`XmppClient::new`].
 //!
 //! # Example
 //!
@@ -119,6 +121,12 @@ pub enum XmppEvent
     /// A one-to-one chat message was received from `from`. `timestamp`
     /// is set when the message carries a delayed-delivery stamp.
     DirectMessage { from: String, body: String, timestamp: Option<String> },
+    /// A presence stanza from `from` advertised XEP-0115 entity capabilities.
+    /// `node` and `ver` identify the peer's disco node (`node#ver`), which can
+    /// be resolved to its feature set with [`XmppClient::disco_info`]; `hash`
+    /// names the algorithm used to build `ver` (e.g. `sha-1`), absent in the
+    /// legacy pre-1.4 caps format.
+    EntityCapabilities { from: String, node: String, ver: String, hash: Option<String> },
 }
 
 /// A participant in a Multi-User Chat room.
@@ -203,6 +211,17 @@ fn iq_error(query: &str, iq_type: &str) -> XmppError
     return XmppError::Protocol(format!("{} query returned iq type '{}'", query, iq_type));
 }
 
+/// Build the available-presence stanza advertising the current XEP-0115 entity
+/// capabilities: the configured caps `node` paired with the `ver` hash of the
+/// disco info the client currently advertises. Recomputed on demand so it always
+/// reflects the latest `set_disco_*`/`set_caps_node` configuration.
+fn build_caps_presence(disco: &LocalDiscoState) -> stanza::caps::CapsPresence
+{
+    let disco = disco.lock().unwrap();
+    let ver = stanza::caps::compute_ver(&disco.info);
+    return stanza::caps::CapsPresence::new(disco.caps_node.clone(), ver);
+}
+
 /// The identities, features, and items this client advertises when answering
 /// incoming XEP-0030 service discovery queries from other entities.
 ///
@@ -214,15 +233,24 @@ pub(crate) struct LocalDisco
 {
     pub(crate) info: DiscoInfo,
     pub(crate) items: Vec<DiscoItem>,
+    /// The URI identifying this client's software, advertised as the `node` of
+    /// the XEP-0115 entity-capabilities `<c/>` element. The `ver` half of the
+    /// caps node is derived from `info`.
+    pub(crate) caps_node: String,
 }
+
+/// Default XEP-0115 caps node: the library's project homepage, identifying the
+/// software behind the advertised capabilities.
+pub(crate) const DEFAULT_CAPS_NODE: &str = "https://github.com/mikaelsahlstrom/libxmpp";
 
 impl Default for LocalDisco
 {
     fn default() -> Self
     {
         // Advertise the one identity and the features we actually answer here:
-        // the two service-discovery namespaces and XEP-0199 ping. Callers can
-        // replace these via the `set_disco_*` methods on [`XmppClient`].
+        // the two service-discovery namespaces, XEP-0199 ping and XEP-0115
+        // entity capabilities. Callers can replace these via the `set_disco_*`
+        // methods on [`XmppClient`].
         return LocalDisco
         {
             info: DiscoInfo
@@ -236,12 +264,14 @@ impl Default for LocalDisco
                     name: Some("libxmpp".to_string()),
                 }],
                 features: vec![
+                    "http://jabber.org/protocol/caps".to_string(),
                     "http://jabber.org/protocol/disco#info".to_string(),
                     "http://jabber.org/protocol/disco#items".to_string(),
                     "urn:xmpp:ping".to_string(),
                 ],
             },
             items: Vec::new(),
+            caps_node: DEFAULT_CAPS_NODE.to_string(),
         };
     }
 }
@@ -418,9 +448,13 @@ impl XmppClient
             sm_state.enable();
         }
 
-        // Broadcast initial available presence so the server routes
-        // incoming directed messages (e.g. one-to-one chats) to this resource.
-        writer.write(b"<presence/>").await?;
+        let local_disco: LocalDiscoState = Arc::new(Mutex::new(LocalDisco::default()));
+
+        // Broadcast initial available presence so the server routes incoming
+        // directed messages (e.g. one-to-one chats) to this resource. The
+        // presence advertises this client's XEP-0115 entity capabilities so
+        // peers can cache its disco info by `node`/`ver` instead of querying it.
+        writer.write(&build_caps_presence(&local_disco).as_bytes()).await?;
         if sm_state.is_enabled()
         {
             sm_state.record_outbound();
@@ -439,7 +473,6 @@ impl XmppClient
         let pending_iqs: PendingIqs = Arc::new(Mutex::new(HashMap::new()));
         let pending_iqs_loop = pending_iqs.clone();
 
-        let local_disco: LocalDiscoState = Arc::new(Mutex::new(LocalDisco::default()));
         let local_disco_loop = local_disco.clone();
 
         let sm_state_loop = sm_state.clone();
@@ -754,6 +787,45 @@ impl XmppClient
         self.local_disco.lock().unwrap().items = items;
     }
 
+    /// Set the URI advertised as the `node` of this client's
+    /// [XEP-0115](https://xmpp.org/extensions/xep-0115.html) entity-capabilities
+    /// `<c/>` element.
+    ///
+    /// The node identifies the client software and defaults to the libxmpp
+    /// project homepage. It takes effect the next time capabilities are
+    /// broadcast, so call [`send_presence`](Self::send_presence) afterwards to
+    /// re-advertise.
+    pub fn set_caps_node(&self, node: &str)
+    {
+        self.local_disco.lock().unwrap().caps_node = node.to_string();
+    }
+
+    /// The current [XEP-0115](https://xmpp.org/extensions/xep-0115.html)
+    /// verification hash (`ver`) for the capabilities this client advertises,
+    /// derived from its disco info.
+    ///
+    /// This is the value paired with the caps node in the `<c/>` element; it
+    /// changes whenever the advertised identities or features change.
+    pub fn caps_ver(&self) -> String
+    {
+        return stanza::caps::compute_ver(&self.local_disco.lock().unwrap().info);
+    }
+
+    /// Broadcast available presence advertising this client's current
+    /// [XEP-0115](https://xmpp.org/extensions/xep-0115.html) entity
+    /// capabilities.
+    ///
+    /// An initial presence is sent automatically on connect; call this to
+    /// re-advertise after changing the disco info or caps node (e.g. via
+    /// [`add_disco_feature`](Self::add_disco_feature) or
+    /// [`set_caps_node`](Self::set_caps_node)) so peers refresh their cached
+    /// view of this client's capabilities.
+    pub async fn send_presence(&self) -> Result<(), XmppError>
+    {
+        let presence = build_caps_presence(&self.local_disco);
+        return self.send_stanza(&presence.as_bytes()).await;
+    }
+
     /// Allocate the next unique IQ stanza `id`, tagged with `prefix` so it is
     /// recognisable in logs (e.g. `ping_3`, `disco_7`).
     fn next_iq_id(&mut self, prefix: &str) -> String
@@ -807,7 +879,7 @@ impl XmppClient
     /// Stops the background reader task, waits for it to exit, and
     /// closes the underlying socket. After this call the event
     /// receiver returned from [`XmppClient::new`] will yield `None`.
-    pub async fn close(mut self)
+    pub async fn close(self)
     {
         self.shutdown.notify_one();
         let _ = self.task.await;
