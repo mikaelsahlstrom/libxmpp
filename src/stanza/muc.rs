@@ -1,4 +1,5 @@
 use super::Stanza;
+use super::delay::Delay;
 use serde::Deserialize;
 
 pub struct MucJoinPresence
@@ -180,14 +181,7 @@ pub struct MucMessage
     #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
-    pub delay: Option<MessageDelay>,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct MessageDelay
-{
-    #[serde(rename = "@stamp", default)]
-    pub stamp: Option<String>,
+    pub delay: Option<Delay>,
 }
 
 impl MucMessage
