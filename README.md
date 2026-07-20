@@ -20,6 +20,10 @@ An async XMPP client library for Rust, built on Tokio.
 - XEP-0115 entity capabilities (advertising the client's disco info as a
   compact `<c/>` hash in outgoing presence, and surfacing peers' advertised
   capabilities as `EntityCapabilities` events)
+- XEP-0203 delayed delivery (recognising the `<delay/>` element on incoming
+  messages — MUC history replay, offline messages — and surfacing its stamp,
+  originating entity, and reason as the `delay` field of `RoomMessage` and
+  `DirectMessage` events)
 
 ## Public API
 
@@ -35,6 +39,9 @@ The crate exposes these top-level items:
 - [`DiscoInfo`](src/lib.rs), [`DiscoIdentity`](src/lib.rs) and
   [`DiscoItem`](src/lib.rs) — the results of XEP-0030 service
   discovery queries.
+- [`Delay`](src/lib.rs) — XEP-0203 delayed-delivery information
+  (stamp, originating entity, and reason) attached to a `RoomMessage`
+  or `DirectMessage` that was stored and delivered later.
 
 `XmppClient` provides:
 

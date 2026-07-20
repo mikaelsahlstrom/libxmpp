@@ -1,4 +1,5 @@
 use super::Stanza;
+use super::delay::Delay;
 use serde::Deserialize;
 
 pub struct ChatMessage
@@ -36,14 +37,7 @@ pub struct IncomingChatMessage
     #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
-    pub delay: Option<ChatMessageDelay>,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct ChatMessageDelay
-{
-    #[serde(rename = "@stamp", default)]
-    pub stamp: Option<String>,
+    pub delay: Option<Delay>,
 }
 
 impl IncomingChatMessage

@@ -7,6 +7,7 @@ pub mod ping;
 pub mod disco;
 pub mod sm;
 pub mod caps;
+pub mod delay;
 
 pub trait Stanza
 {

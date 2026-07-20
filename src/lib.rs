@@ -12,9 +12,12 @@
 //! acknowledgement requests and confirming delivery of sent stanzas via
 //! [`XmppClient::request_ack`]), and advertising XEP-0115 entity
 //! capabilities in outgoing presence while surfacing peers' capabilities
-//! as [`XmppEvent::EntityCapabilities`] events. Server events are
-//! delivered as [`XmppEvent`] values on an [`mpsc::Receiver`] returned
-//! from [`XmppClient::new`].
+//! as [`XmppEvent::EntityCapabilities`] events, and recognising XEP-0203
+//! delayed-delivery information on incoming messages (surfaced as the
+//! `delay` field of [`XmppEvent::RoomMessage`] and
+//! [`XmppEvent::DirectMessage`]). Server events are delivered as
+//! [`XmppEvent`] values on an [`mpsc::Receiver`] returned from
+//! [`XmppClient::new`].
 //!
 //! # Example
 //!
@@ -108,9 +111,9 @@ pub enum XmppEvent
     /// An occupant left a MUC room the local user is in.
     MemberLeft { room: String, nick: String },
     /// A group chat message was received from `nick` in `room`.
-    /// `timestamp` is set when the message carries a delayed-delivery
-    /// stamp (e.g. history replay on join).
-    RoomMessage { room: String, nick: String, body: String, timestamp: Option<String> },
+    /// `delay` is set when the message carries XEP-0203 delayed-delivery
+    /// information (e.g. discussion history replayed on join).
+    RoomMessage { room: String, nick: String, body: String, delay: Option<Delay> },
     /// A MUC room's subject was set or changed.
     RoomSubject { room: String, subject: String },
     /// A presence stanza of type `error` was received. `error_type` is
@@ -118,15 +121,48 @@ pub enum XmppEvent
     /// defined condition (e.g. `forbidden`, `not-authorized`), and
     /// `text` is the optional human-readable description.
     PresenceError { from: String, error_type: String, condition: String, text: Option<String> },
-    /// A one-to-one chat message was received from `from`. `timestamp`
-    /// is set when the message carries a delayed-delivery stamp.
-    DirectMessage { from: String, body: String, timestamp: Option<String> },
+    /// A one-to-one chat message was received from `from`. `delay` is
+    /// set when the message carries XEP-0203 delayed-delivery information
+    /// (e.g. a message stored while this client was offline).
+    DirectMessage { from: String, body: String, delay: Option<Delay> },
     /// A presence stanza from `from` advertised XEP-0115 entity capabilities.
     /// `node` and `ver` identify the peer's disco node (`node#ver`), which can
     /// be resolved to its feature set with [`XmppClient::disco_info`]; `hash`
     /// names the algorithm used to build `ver` (e.g. `sha-1`), absent in the
     /// legacy pre-1.4 caps format.
     EntityCapabilities { from: String, node: String, ver: String, hash: Option<String> },
+}
+
+/// [XEP-0203](https://xmpp.org/extensions/xep-0203.html) delayed-delivery
+/// information attached to a message that was stored and delivered later than it
+/// was originally sent — for example MUC discussion history replayed on join, or
+/// a one-to-one message stored while the recipient was offline.
+///
+/// A message carrying no `<delay/>` element produces no `Delay`, so its presence
+/// on an event is itself the signal that the message is not "live".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delay
+{
+    /// The time the message was originally sent, formatted per XEP-0082 (e.g.
+    /// `2025-01-01T12:00:00Z`). Required by the specification, but optional here
+    /// so a malformed `<delay/>` still yields the rest of its fields.
+    pub stamp: Option<String>,
+    /// The JID of the entity that applied the delay (the MUC or the sending
+    /// user's server), when the server includes it.
+    pub from: Option<String>,
+    /// An optional human-readable description of the reason for the delay.
+    pub reason: Option<String>,
+}
+
+impl From<stanza::delay::Delay> for Delay
+{
+    fn from(delay: stanza::delay::Delay) -> Self
+    {
+        // Treat an empty reason (e.g. `<delay .../>` with no text) as absent so
+        // callers do not have to distinguish `Some("")` from `None`.
+        let reason = delay.reason.filter(|r| !r.is_empty());
+        return Delay { stamp: delay.stamp, from: delay.from, reason };
+    }
 }
 
 /// A participant in a Multi-User Chat room.

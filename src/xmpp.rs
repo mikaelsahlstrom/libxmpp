@@ -716,8 +716,8 @@ async fn process_chat_message(xml: &str, event_tx: &mpsc::Sender<XmppEvent>)
 
     if let (Some(from), Some(body)) = (msg.from, msg.body)
     {
-        let timestamp = msg.delay.and_then(|d| d.stamp);
-        let _ = event_tx.send(XmppEvent::DirectMessage { from, body, timestamp }).await;
+        let delay = msg.delay.map(Into::into);
+        let _ = event_tx.send(XmppEvent::DirectMessage { from, body, delay }).await;
     }
 }
 
@@ -758,13 +758,13 @@ async fn process_groupchat_message(
 
         if let Some(ref body) = msg.body
         {
-            let timestamp = msg.delay.as_ref().and_then(|d| d.stamp.clone());
+            let delay = msg.delay.as_ref().map(|d| d.clone().into());
             let _ = event_tx.send(XmppEvent::RoomMessage
             {
                 room: room.to_string(),
                 nick: nick.to_string(),
                 body: body.clone(),
-                timestamp,
+                delay,
             }).await;
         }
     }
@@ -783,13 +783,13 @@ async fn process_groupchat_message(
 
         if let Some(ref body) = msg.body
         {
-            let timestamp = msg.delay.as_ref().and_then(|d| d.stamp.clone());
+            let delay = msg.delay.as_ref().map(|d| d.clone().into());
             messages.push(XmppEvent::RoomMessage
             {
                 room: room.to_string(),
                 nick: nick.to_string(),
                 body: body.clone(),
-                timestamp,
+                delay,
             });
         }
     }
@@ -1147,6 +1147,81 @@ mod tests
         ).await;
 
         assert!(matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn direct_message_surfaces_delay()
+    {
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let (writer, _server) = loopback_writer().await;
+
+        // A one-to-one message stored while offline carries an XEP-0203 delay
+        // describing when and by whom it was held.
+        process_stanza(
+            "<message type='chat' from='alice@example.com'>\
+             <body>Offline message</body>\
+             <delay xmlns='urn:xmpp:delay' from='example.com' \
+             stamp='2025-01-01T12:00:00Z'>Offline Storage</delay>\
+             </message>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+        ).await;
+
+        match event_rx.try_recv()
+        {
+            Ok(XmppEvent::DirectMessage { from, body, delay }) =>
+            {
+                assert_eq!(from, "alice@example.com");
+                assert_eq!(body, "Offline message");
+                let delay = delay.expect("expected delay information");
+                assert_eq!(delay.stamp.as_deref(), Some("2025-01-01T12:00:00Z"));
+                assert_eq!(delay.from.as_deref(), Some("example.com"));
+                assert_eq!(delay.reason.as_deref(), Some("Offline Storage"));
+            }
+            other => panic!("expected DirectMessage event, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_message_without_delay_has_none()
+    {
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let (writer, _server) = loopback_writer().await;
+
+        // A live message carries no <delay/>, so its delay field is absent.
+        process_stanza(
+            "<message type='chat' from='alice@example.com'><body>Hi</body></message>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+        ).await;
+
+        match event_rx.try_recv()
+        {
+            Ok(XmppEvent::DirectMessage { delay, .. }) => assert!(delay.is_none()),
+            other => panic!("expected DirectMessage event, got {:?}", other),
+        }
     }
 
     #[tokio::test]
