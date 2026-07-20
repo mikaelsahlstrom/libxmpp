@@ -104,7 +104,7 @@ pub async fn setup_connection(event_tx: &mpsc::Sender<XmppEvent>, jid: &str, pas
     // XEP-0198 stream management. Enabled once the resource is bound, so the
     // server counts our stanzas (and we count its) from this point on. Requested
     // only when advertised; a refusal is non-fatal and simply leaves it off.
-    let sm_enabled = if features.sm.is_some()
+    let sm_enabled = if !features.sm.is_empty()
     {
         enable_stream_management(&mut tcp, &mut framer).await?
     }

@@ -81,7 +81,7 @@ pub struct StreamFeatures
     #[serde(rename = "bind", default)]
     pub bind: Option<BindFeature>,
     #[serde(rename = "sm", default)]
-    pub sm: Option<SmFeature>,
+    pub sm: Vec<SmFeature>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -90,11 +90,19 @@ pub struct StartTls {}
 #[derive(Deserialize, Debug)]
 pub struct BindFeature {}
 
-/// The `<sm xmlns='urn:xmpp:sm:3'/>` stream feature advertising
+/// An `<sm/>` stream feature advertising
 /// [XEP-0198](https://xmpp.org/extensions/xep-0198.html) stream management.
 /// Present in the post-authentication features when the server supports it.
+///
+/// Servers commonly advertise more than one — typically both
+/// `urn:xmpp:sm:2` and `urn:xmpp:sm:3` — so `StreamFeatures::sm` is a `Vec`.
+/// The `xmlns` distinguishes the versions.
 #[derive(Deserialize, Debug)]
-pub struct SmFeature {}
+pub struct SmFeature
+{
+    #[serde(rename = "@xmlns", default)]
+    pub xmlns: Option<String>,
+}
 
 pub struct StartTlsRequest;
 
@@ -168,7 +176,22 @@ mod tests
             <sm xmlns='urn:xmpp:sm:3'/></stream:features>";
         let features = StreamFeatures::from_xml(xml).unwrap();
         assert!(features.bind.is_some());
-        assert!(features.sm.is_some());
+        assert_eq!(features.sm.len(), 1);
+    }
+
+    #[test]
+    fn parse_multiple_sm_features()
+    {
+        // Servers commonly advertise stream management in both the :2 and :3
+        // namespaces; both `<sm>` elements must be collected rather than
+        // rejected as a duplicate field.
+        let xml = "<stream:features xmlns:stream='http://etherx.jabber.org/streams'>\
+            <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/>\
+            <sm xmlns='urn:xmpp:sm:2'/>\
+            <sm xmlns='urn:xmpp:sm:3'/></stream:features>";
+        let features = StreamFeatures::from_xml(xml).unwrap();
+        assert_eq!(features.sm.len(), 2);
+        assert!(features.sm.iter().any(|sm| sm.xmlns.as_deref() == Some("urn:xmpp:sm:3")));
     }
 
     #[test]
@@ -177,6 +200,6 @@ mod tests
         let xml = "<stream:features xmlns:stream='http://etherx.jabber.org/streams'>\
             <bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>";
         let features = StreamFeatures::from_xml(xml).unwrap();
-        assert!(features.sm.is_none());
+        assert!(features.sm.is_empty());
     }
 }
