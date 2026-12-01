@@ -317,13 +317,29 @@ pub struct MamForwardedMessage
     #[serde(rename = "@type", default)]
     pub message_type: Option<String>,
     #[serde(default)]
-    pub body: Option<String>,
+    pub body: Vec<MamText>,
     #[serde(default)]
-    pub subject: Option<String>,
+    pub subject: Vec<MamText>,
     #[serde(default)]
     pub delay: Option<Delay>,
     #[serde(rename = "stanza-id", default)]
     pub stanza_id: Option<MamStanzaId>,
+}
+
+/// A `<body>` or `<subject>` element from an archived message, with its
+/// language if tagged.
+///
+/// A message may legitimately carry several of these — one per
+/// `xml:lang` alternative (RFC 6121 §8.5.2.2.1) — so both are parsed as a
+/// sequence; the consuming [`MamArchivedMessage`](crate::MamArchivedMessage)
+/// selects one for its convenience `body`/`subject` fields.
+#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct MamText
+{
+    #[serde(rename = "@xml:lang", default)]
+    pub lang: Option<String>,
+    #[serde(rename = "$text", default)]
+    pub text: String,
 }
 
 /// A XEP-0359 stanza ID on the archived message, identifying where the
@@ -678,7 +694,7 @@ mod tests
         let message = forwarded.message.as_ref().unwrap();
         assert_eq!(message.from.as_deref(), Some("witch@shakespeare.lit"));
         assert_eq!(message.to.as_deref(), Some("macbeth@shakespeare.lit"));
-        assert_eq!(message.body.as_deref(), Some("Hail to thee"));
+        assert_eq!(message.body, [MamText { lang: None, text: "Hail to thee".to_string() }]);
         assert_eq!(message.message_type, None);
     }
 
@@ -708,8 +724,36 @@ mod tests
         let message = msg.result.forwarded.message.as_ref().unwrap();
         assert_eq!(message.message_type.as_deref(), Some("groupchat"));
         assert_eq!(message.id.as_deref(), Some("162BEBB1-F6DB-4D9A-9BD8-CFDCC801A0B2"));
-        assert_eq!(message.body.as_deref(), Some("Thrice and once the hedge-pig whined."));
+        assert_eq!(message.body, [MamText { lang: None, text: "Thrice and once the hedge-pig whined.".to_string() }]);
         assert_eq!(message.stanza_id, None);
+    }
+
+    #[test]
+    fn parse_result_with_repeated_language_bodies()
+    {
+        // Multiple <body/> (and <subject/>) elements with different xml:lang
+        // values are a valid message form (RFC 6121 §8.5.2.2.1): they must
+        // deserialize as a sequence rather than fail on duplicates.
+        let xml = "<message from='juliet@capulet.lit'>\
+            <result xmlns='urn:xmpp:mam:2' queryid='q1' id='multilingual'>\
+            <forwarded xmlns='urn:xmpp:forward:0'>\
+            <message xmlns='jabber:client' from='a@b' type='chat'>\
+            <subject xml:lang='de'>Betreff</subject>\
+            <subject>Fallback subject</subject>\
+            <body xml:lang='de'>Hallo</body>\
+            <body xml:lang='en'>Hello</body>\
+            </message></forwarded></result></message>";
+
+        let msg = MamResultMessage::from_xml(xml).unwrap();
+        let message = msg.result.forwarded.message.as_ref().unwrap();
+        assert_eq!(message.body, vec![
+            MamText { lang: Some("de".to_string()), text: "Hallo".to_string() },
+            MamText { lang: Some("en".to_string()), text: "Hello".to_string() },
+        ]);
+        assert_eq!(message.subject, vec![
+            MamText { lang: Some("de".to_string()), text: "Betreff".to_string() },
+            MamText { lang: None, text: "Fallback subject".to_string() },
+        ]);
     }
 
     #[test]

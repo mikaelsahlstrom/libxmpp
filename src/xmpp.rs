@@ -135,7 +135,7 @@ async fn enable_stream_management(tcp: &mut Tcp, framer: &mut XmlFramer) -> Resu
     // fields and be mistaken for success.
     match peek_root(&frame)
     {
-        Some((root, _, _)) if root == "enabled" =>
+        Some((root, _, _, _)) if root == "enabled" =>
         {
             match stanza::sm::Enabled::from_xml(&frame)
             {
@@ -327,10 +327,10 @@ async fn do_bind(
 }
 
 /// Inspect only the root element of a stanza, returning its local name and the
-/// values of its `type` and `id` attributes. Dispatch is driven by this parsed
-/// view rather than substring matching, so body text can never be mistaken for
-/// markup.
-fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>)>
+/// values of its `type`, `id`, and `from` attributes. Dispatch is driven by
+/// this parsed view rather than substring matching, so body text can never be
+/// mistaken for markup.
+fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>, Option<String>)>
 {
     let mut reader = Reader::from_str(xml);
 
@@ -345,17 +345,19 @@ fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>)>
 
                 let mut stanza_type = None;
                 let mut id = None;
+                let mut from = None;
                 for attr in e.attributes().flatten()
                 {
                     match attr.key.local_name().as_ref()
                     {
                         b"type" => stanza_type = attr.unescape_value().ok().map(|v| v.to_string()),
                         b"id" => id = attr.unescape_value().ok().map(|v| v.to_string()),
+                        b"from" => from = attr.unescape_value().ok().map(|v| v.to_string()),
                         _ => {}
                     }
                 }
 
-                return Some((name, stanza_type, id));
+                return Some((name, stanza_type, id, from));
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -394,9 +396,10 @@ pub async fn process_stanza(
     local_disco: &LocalDiscoState,
     sm: &SharedSmState,
     mam_queries: &PendingMamQueries,
+    own_bare: &str,
 )
 {
-    let (root, stanza_type, id) = match peek_root(xml)
+    let (root, stanza_type, id, from) = match peek_root(xml)
     {
         Some(v) => v,
         None => return,
@@ -477,18 +480,58 @@ pub async fn process_stanza(
             // Wake any caller awaiting this IQ's reply, handing over the raw
             // reply stanza so it can parse the response body. Both a result and
             // an error count as a reply: either proves the peer is reachable.
+            //
+            // But a reply is only accepted from the entity that was asked:
+            // stanza ids are predictable, so a reply correlated by id alone
+            // would let any entity forge completion of a pending request —
+            // including a MAM query's `<fin/>`, truncating or fabricating its
+            // result stream. A rejected reply is merely discarded: the entry
+            // stays registered so the genuine reply can still arrive.
             if let Some(id) = id
             {
-                if let Some(tx) = pending_iqs.lock().unwrap().remove(&id)
-                {
-                    let _ = tx.send(xml.to_string());
-                }
+                // Everything this reply may complete validates its source:
+                // the pending request (if one is registered) is checked
+                // against the entity that was asked, and the MAM query (if
+                // one is open) against the queried archive. Both checks
+                // agree in normal operation, but the query's result stream
+                // must also close when only it is registered.
+                let entry_source = pending_iqs.lock().unwrap().get(&id)
+                    .map(|entry| entry.source.clone());
+                let open_query = mam_queries.lock().unwrap().get(&id)
+                    .map(|sink| (sink.archive.clone(), sink.own_archive));
+                let query_source_ok = open_query.as_ref()
+                    .map(|(archive, own_archive)| mam_source_matches(archive, *own_archive, from.as_deref()))
+                    .unwrap_or(true);
 
-                // An IQ reply with a MAM query's id terminates that query (the
-                // <fin/> result, or an error such as item-not-found). Closing
-                // its result stream makes the caller's next_message() yield
-                // None; results buffered before the fin remain available.
-                mam_queries.lock().unwrap().remove(&id);
+                let accepted = entry_source.as_ref()
+                    .map(|source| source.accepts(from.as_deref(), own_bare))
+                    .unwrap_or(true)
+                    && query_source_ok;
+
+                if accepted
+                {
+                    let entry = pending_iqs.lock().unwrap().remove(&id);
+                    if let Some(entry) = entry
+                    {
+                        let _ = entry.tx.send(xml.to_string());
+                    }
+
+                    // An IQ reply with a MAM query's id terminates that query (the
+                    // <fin/> result, or an error such as item-not-found). Closing
+                    // its result stream makes the caller's next_message() yield
+                    // None; results buffered before the fin remain available.
+                    mam_queries.lock().unwrap().remove(&id);
+                }
+                else if entry_source.is_some() || open_query.is_some()
+                {
+                    log::warn!(
+                        "Disregarding IQ reply with id {} from {} (expected a different source)",
+                        id,
+                        from.as_deref().unwrap_or("(no from)")
+                    );
+                    // A rejected reply registers nothing: the genuine reply
+                    // can still arrive and complete the request or query.
+                }
             }
         }
         ("iq", Some("get")) =>
@@ -604,6 +647,19 @@ async fn process_entity_caps(xml: &str, event_tx: &mpsc::Sender<XmppEvent>)
     let _ = event_tx.send(XmppEvent::EntityCapabilities { from, node, ver, hash }).await;
 }
 
+/// The §8.2 source check shared by MAM results and their closing `<fin/>`
+/// replies: the sender must be exactly the queried bare archive JID. Only the
+/// implicit own archive (`own_archive`) answers impersonally, and may omit
+/// `from`.
+fn mam_source_matches(archive: &str, own_archive: bool, from: Option<&str>) -> bool
+{
+    return match from
+    {
+        Some(f) => f == archive,
+        None => own_archive,
+    };
+}
+
 /// Try to handle a message stanza as an XEP-0313 archive result.
 ///
 /// Returns `true` when the stanza really was a MAM result (regardless of
@@ -638,8 +694,8 @@ async fn process_mam_result(xml: &str, mam_queries: &PendingMamQueries) -> bool
     };
 
     let open = mam_queries.lock().unwrap().get(&queryid)
-        .map(|sink| (sink.archive.clone(), sink.tx.clone()));
-    let Some((archive, tx)) = open else
+        .map(|sink| (sink.archive.clone(), sink.own_archive, sink.tx.clone()));
+    let Some((archive, own_archive, tx)) = open else
     {
         // §8.2: ignore results that do not match an open query.
         log::warn!("Disregarding unsolicited MAM result for unknown queryid {}", queryid);
@@ -647,17 +703,18 @@ async fn process_mam_result(xml: &str, mam_queries: &PendingMamQueries) -> bool
     };
 
     // §8.2: a client MUST verify that the source of a result matches the
-    // queried entity; the archive address is always a bare JID.
-    if let Some(from) = &parsed.from
+    // queried entity. The archive is always addressed by its bare JID and
+    // answers from exactly that JID, so a resource-qualified sender (e.g. a
+    // MUC-occupied stanza reflected as `room@service/nick`) or any other JID
+    // fails the check. Results for the implicit own archive are the one
+    // exception: they are sent impersonally and may omit `from`.
+    if !mam_source_matches(&archive, own_archive, parsed.from.as_deref())
     {
-        if crate::bare_jid(from) != archive
-        {
-            log::warn!(
-                "Disregarding MAM result from {} for query {} (archive {})",
-                from, queryid, archive
-            );
-            return true;
-        }
+        log::warn!(
+            "Disregarding MAM result from {} for query {} (archive {})",
+            parsed.from.as_deref().unwrap_or("(no from)"), queryid, archive
+        );
+        return true;
     }
 
     if tx.send(MamArchivedMessage::from(parsed)).is_err()
@@ -668,6 +725,18 @@ async fn process_mam_result(xml: &str, mam_queries: &PendingMamQueries) -> bool
     }
 
     return true;
+}
+
+/// Drop all pending IQ reply entries and open MAM query registries.
+///
+/// Called when the reader task exits: with the connection gone no reply can
+/// ever arrive, so the registered senders must be dropped. That closes each
+/// MAM query's result channel (after buffered results drain) and surfaces
+/// `Disconnected` to IQ waiters instead of leaving their channels pending.
+pub(crate) fn release_pending(pending_iqs: &PendingIqs, mam_queries: &PendingMamQueries)
+{
+    pending_iqs.lock().unwrap().clear();
+    mam_queries.lock().unwrap().clear();
 }
 
 async fn process_presence_error(
@@ -890,6 +959,11 @@ async fn process_groupchat_message(
 mod tests
 {
     use super::*;
+    use crate::{ PendingIq, PendingIqSource };
+
+    /// The client's own bare JID, as passed to the process_stanza harness
+    /// in these tests.
+    const OWN_BARE: &str = "romeo@montague.lit";
 
     #[test]
     fn parse_jid_strips_resource()
@@ -908,9 +982,17 @@ mod tests
     #[test]
     fn peek_root_reads_name_and_type()
     {
-        let (name, typ, _id) = peek_root("<message type='chat' from='a@b'><body>hi</body></message>").unwrap();
+        let (name, typ, _id, _from) = peek_root("<message type='chat' from='a@b'><body>hi</body></message>").unwrap();
         assert_eq!(name, "message");
         assert_eq!(typ.as_deref(), Some("chat"));
+    }
+
+    #[test]
+    fn peek_root_reads_from()
+    {
+        let (_, _, id, from) = peek_root("<iq type='result' id='q1' from='room@muc.example'/>").unwrap();
+        assert_eq!(id.as_deref(), Some("q1"));
+        assert_eq!(from.as_deref(), Some("room@muc.example"));
     }
 
     #[test]
@@ -918,7 +1000,7 @@ mod tests
     {
         // A body that contains markup-like text must not change the dispatch:
         // the root element is still a type='chat' message.
-        let (name, typ, _id) = peek_root(
+        let (name, typ, _id, _from) = peek_root(
             "<message type='chat' from='a@b'><body>look: type='groupchat'</body></message>"
         ).unwrap();
         assert_eq!(name, "message");
@@ -928,7 +1010,7 @@ mod tests
     #[test]
     fn peek_root_handles_self_closing()
     {
-        let (name, typ, _id) = peek_root("<presence type='unavailable'/>").unwrap();
+        let (name, typ, _id, _from) = peek_root("<presence type='unavailable'/>").unwrap();
         assert_eq!(name, "presence");
         assert_eq!(typ.as_deref(), Some("unavailable"));
     }
@@ -936,7 +1018,7 @@ mod tests
     #[test]
     fn peek_root_reads_iq_id()
     {
-        let (name, typ, id) = peek_root("<iq type='result' id='ping_1'/>").unwrap();
+        let (name, typ, id, _from) = peek_root("<iq type='result' id='ping_1'/>").unwrap();
         assert_eq!(name, "iq");
         assert_eq!(typ.as_deref(), Some("result"));
         assert_eq!(id.as_deref(), Some("ping_1"));
@@ -981,7 +1063,7 @@ mod tests
 
         let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        pending_iqs.lock().unwrap().insert("ping_1".to_string(), tx);
+        pending_iqs.lock().unwrap().insert("ping_1".to_string(), PendingIq { source: PendingIqSource::Impersonal, tx });
 
         let mam_queries = empty_mam_queries();
         let (writer, _server) = loopback_writer().await;
@@ -998,11 +1080,133 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         // The caller receives the raw reply stanza so it can parse any payload.
         assert_eq!(rx.await.unwrap(), "<iq type='result' id='ping_1'/>");
         assert!(pending_iqs.lock().unwrap().is_empty());
+    }
+
+    /// Register a pending IQ reply channel with the given source rule,
+    /// returning the receiving end.
+    fn open_pending_iq(pending_iqs: &PendingIqs, id: &str, source: PendingIqSource)
+        -> tokio::sync::oneshot::Receiver<String>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending_iqs.lock().unwrap().insert(id.to_string(), PendingIq { source, tx });
+        return rx;
+    }
+
+    #[tokio::test]
+    async fn iq_reply_from_wrong_source_is_disregarded()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        let mut rx = open_pending_iq(&pending_iqs, "disco_12", PendingIqSource::Bare("alice@example.net".to_string()));
+
+        // stanza ids are predictable, but a reply from an entity that was not
+        // asked must not be able to complete the request.
+        process_stanza(
+            "<iq type='result' id='disco_12' from='evil@example.org'/>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(pending_iqs.lock().unwrap().contains_key("disco_12"));
+
+        // The genuine reply still completes the request.
+        process_stanza(
+            "<iq type='result' id='disco_12' from='alice@example.net'/>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert_eq!(rx.try_recv().unwrap(), "<iq type='result' id='disco_12' from='alice@example.net'/>");
+        assert!(pending_iqs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn impersonal_iq_reply_is_accepted_only_without_a_foreign_from()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        // A request to our own account/server is answered impersonally: a
+        // reply without a from — or from our own bare JID — is genuine, while
+        // a from belonging to anyone else is a spoofed id.
+        let mut rx = open_pending_iq(&pending_iqs, "ping_2", PendingIqSource::Impersonal);
+
+        process_stanza(
+            "<iq type='result' id='ping_2'/>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert_eq!(rx.try_recv().unwrap(), "<iq type='result' id='ping_2'/>");
+
+        let mut rx = open_pending_iq(&pending_iqs, "ping_3", PendingIqSource::Impersonal);
+
+        process_stanza(
+            "<iq type='error' id='ping_3' from='evil@example.org'/>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(pending_iqs.lock().unwrap().contains_key("ping_3"));
     }
 
     #[tokio::test]
@@ -1032,6 +1236,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         let mut buf = vec![0u8; 4096];
@@ -1071,6 +1276,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         let mut buf = vec![0u8; 4096];
@@ -1108,6 +1314,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         // No reply is sent, so a short read times out instead of returning data.
@@ -1140,6 +1347,7 @@ mod tests
             &local_disco,
             sm,
             &mam_queries,
+            OWN_BARE,
         ).await;
     }
 
@@ -1217,6 +1425,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         match event_rx.try_recv()
@@ -1256,6 +1465,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         assert!(matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
@@ -1290,6 +1500,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         match event_rx.try_recv()
@@ -1331,6 +1542,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         match event_rx.try_recv()
@@ -1356,13 +1568,16 @@ mod tests
 
     /// Register an open MAM query sink and process a stanza, returning the
     /// receiving end of the query's result stream.
-    fn open_mam_query(mam_queries: &PendingMamQueries, queryid: &str, archive: &str)
+    ///
+    /// `own_archive` mirrors `MamQuerySink::own_archive`: once `true`, results
+    /// without a `from` are accepted for this query.
+    fn open_mam_query(mam_queries: &PendingMamQueries, queryid: &str, archive: &str, own_archive: bool)
         -> tokio::sync::mpsc::UnboundedReceiver<crate::MamArchivedMessage>
     {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         mam_queries.lock().unwrap().insert(
             queryid.to_string(),
-            crate::MamQuerySink { archive: archive.to_string(), tx },
+            crate::MamQuerySink { archive: archive.to_string(), own_archive, tx },
         );
         return rx;
     }
@@ -1379,7 +1594,7 @@ mod tests
         let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
         let mam_queries = empty_mam_queries();
 
-        let mut rx = open_mam_query(&mam_queries, "mamq_1", "juliet@capulet.lit");
+        let mut rx = open_mam_query(&mam_queries, "mamq_1", "juliet@capulet.lit", false);
 
         // Example 3: an archive result for the open query. The `from` matches
         // the queried archive so the §8.2 source check lets it through.
@@ -1401,6 +1616,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         let msg = rx.try_recv().unwrap();
@@ -1428,7 +1644,7 @@ mod tests
         let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
         let mam_queries = empty_mam_queries();
 
-        let mut rx = open_mam_query(&mam_queries, "mamq_2", "juliet@capulet.lit");
+        let mut rx = open_mam_query(&mam_queries, "mamq_2", "juliet@capulet.lit", false);
 
         // §8.2: the from does not match the queried archive, so the result
         // must be disregarded rather than delivered.
@@ -1447,6 +1663,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         assert!(matches!(
@@ -1483,6 +1700,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         assert!(matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
@@ -1500,12 +1718,13 @@ mod tests
         let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
         let mam_queries = empty_mam_queries();
 
-        let mut rx = open_mam_query(&mam_queries, "mamq_3", "juliet@capulet.lit");
+        let mut rx = open_mam_query(&mam_queries, "mamq_3", "juliet@capulet.lit", false);
 
         // One result, then the closing <fin/> iq, which carries the same id
-        // as the queryid.
+        // as the queryid. Both stanzas come from the queried archive itself.
         let xml =
-            "<message><result xmlns='urn:xmpp:mam:2' queryid='mamq_3' id='uid1'>\
+            "<message from='juliet@capulet.lit'>\
+             <result xmlns='urn:xmpp:mam:2' queryid='mamq_3' id='uid1'>\
              <forwarded xmlns='urn:xmpp:forward:0'>\
              <message xmlns='jabber:client' from='a@b'><body>one</body></message>\
              </forwarded></result></message>";
@@ -1520,10 +1739,11 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         process_stanza(
-            "<iq type='result' id='mamq_3'>\
+            "<iq type='result' id='mamq_3' from='juliet@capulet.lit'>\
              <fin xmlns='urn:xmpp:mam:2' complete='true'>\
              <set xmlns='http://jabber.org/protocol/rsm'>\
              <first index='0'>uid1</first><last>uid1</last>\
@@ -1537,6 +1757,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         // The result buffered before the fin is still delivered, after which
@@ -1547,6 +1768,207 @@ mod tests
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
         // The sink was cleaned up.
+        assert!(mam_queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mam_result_from_resource_qualified_sender_is_disregarded()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        let mut rx = open_mam_query(&mam_queries, "mamq_4", "coven@chat.shakespeare.lit", false);
+
+        // A MUC archive is queried by its bare JID, but the result claims to
+        // come from a resource-qualified sender — e.g. an occupant's payload
+        // reflected by the room with a guessed queryid. The bare JID matching
+        // the archive is not enough: only the exact bare archive sender is.
+        process_stanza(
+            "<message from='coven@chat.shakespeare.lit/firstwitch'>\
+             <result xmlns='urn:xmpp:mam:2' queryid='mamq_4' id='spoofed'>\
+             <forwarded xmlns='urn:xmpp:forward:0'>\
+             <message xmlns='jabber:client' from='another@b'><body> injection</body></message>\
+             </forwarded></result></message>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // The query is still open for the genuine results.
+        assert!(mam_queries.lock().unwrap().contains_key("mamq_4"));
+    }
+
+    #[tokio::test]
+    async fn mam_result_without_from_is_disregarded_for_a_queried_archive()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        let mut rx = open_mam_query(&mam_queries, "mamq_5", "coven@chat.shakespeare.lit", false);
+
+        // An explicitly queried archive always sends results from its bare
+        // JID; a result without any from cannot be source-checked and is
+        // disregarded.
+        process_stanza(
+            "<message><result xmlns='urn:xmpp:mam:2' queryid='mamq_5' id='anonym'>\
+             <forwarded xmlns='urn:xmpp:forward:0'>\
+             <message xmlns='jabber:client' from='a@b'><body>unattributed</body></message>\
+             </forwarded></result></message>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(mam_queries.lock().unwrap().contains_key("mamq_5"));
+    }
+
+    #[tokio::test]
+    async fn mam_result_without_from_is_accepted_for_own_archive()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        // The implicit own archive answers impersonally, so a result without
+        // a from is genuine there.
+        let mut rx = open_mam_query(&mam_queries, "mamq_6", OWN_BARE, true);
+
+        process_stanza(
+            "<message><result xmlns='urn:xmpp:mam:2' queryid='mamq_6' id='28482-98726-73623'>\
+             <forwarded xmlns='urn:xmpp:forward:0'>\
+             <message xmlns='jabber:client' from='romeo@montague.lit/orchard' \
+             to='juliet@capulet.lit' type='chat'>\
+             <body>impression of a quote</body>\
+             </message></forwarded></result></message>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        let msg = rx.try_recv().unwrap();
+        assert_eq!(msg.id, "28482-98726-73623");
+        // The impersonal result carries no from, so the archived message's
+        // archive field is unset; the query still delivered it because the
+        // own-archive query accepts from-less results.
+        assert_eq!(msg.archive, None);
+    }
+
+    #[tokio::test]
+    async fn forged_fin_from_wrong_source_does_not_close_query()
+    {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut pending_joins = HashMap::new();
+        let mut pending_messages = HashMap::new();
+        let mut joined_rooms = HashSet::new();
+        let pending_iqs: PendingIqs = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (writer, _server) = loopback_writer().await;
+        let local_disco: LocalDiscoState = std::sync::Arc::new(std::sync::Mutex::new(crate::LocalDisco::default()));
+        let mam_queries = empty_mam_queries();
+
+        let mut rx = open_mam_query(&mam_queries, "mamq_7", "coven@chat.shakespeare.lit", false);
+        let mut fin_rx = open_pending_iq(
+            &pending_iqs,
+            "mamq_7",
+            PendingIqSource::Exact("coven@chat.shakespeare.lit".to_string()),
+        );
+
+        // A closing reply from the archive itself terminates the query, but a
+        // resource-qualified sender claiming the same JID must not: the
+        // stream stays open and the waiting caller is not handed a forged fin.
+        process_stanza(
+            "<iq type='result' id='mamq_7' from='coven@chat.shakespeare.lit/firstwitch'>\
+             <fin xmlns='urn:xmpp:mam:2' complete='true'/></iq>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            fin_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(mam_queries.lock().unwrap().contains_key("mamq_7"));
+
+        // The genuine closer (exact bare JID) still completes everything.
+        process_stanza(
+            "<iq type='result' id='mamq_7' from='coven@chat.shakespeare.lit'>\
+             <fin xmlns='urn:xmpp:mam:2' complete='true'>\
+             <set xmlns='http://jabber.org/protocol/rsm'>\
+             <last>last-uid</last></set></fin></iq>",
+            &event_tx,
+            &mut pending_joins,
+            &mut pending_messages,
+            &mut joined_rooms,
+            &pending_iqs,
+            &writer,
+            &local_disco,
+            &disabled_sm(),
+            &mam_queries,
+            OWN_BARE,
+        ).await;
+
+        assert!(fin_rx.try_recv().unwrap().contains("from='coven@chat.shakespeare.lit'"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
         assert!(mam_queries.lock().unwrap().is_empty());
     }
 
@@ -1576,6 +1998,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         match event_rx.try_recv()
@@ -1614,6 +2037,7 @@ mod tests
             &local_disco,
             &disabled_sm(),
             &mam_queries,
+            OWN_BARE,
         ).await;
 
         assert!(matches!(event_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));

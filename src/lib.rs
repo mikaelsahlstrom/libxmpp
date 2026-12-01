@@ -75,17 +75,84 @@ pub use error::XmppError;
 use stanza::Stanza;
 use xml_framer::XmlFramer;
 
+/// One in-flight IQ request awaiting a reply.
+///
+/// Besides the reply channel, each entry carries the source check the reader
+/// task must apply before accepting a reply: replies are correlated by stanza
+/// `id`, forgeable by any entity that can guess the (predictable) id, so the
+/// reply's `from` must be verified against the entity that was actually
+/// asked. See [`PendingIqSource`].
+pub(crate) struct PendingIq
+{
+    pub(crate) source: PendingIqSource,
+    pub(crate) tx: oneshot::Sender<String>,
+}
+
+/// What the reader task must see in an IQ reply's `from` to accept it as the
+/// reply to a pending request.
+///
+/// Replies to requests sent without a `to` (to our own account or the bare
+/// server) are legitimately impersonal — the server omits `from` on them —
+/// which is why the lenient variant exists; for any other target the reply
+/// must be traceable to the entity that was asked.
+#[derive(Clone)]
+pub(crate) enum PendingIqSource
+{
+    /// The reply may be impersonal (no `from`), as for queries to our own
+    /// account or the bare server; a reply that *does* carry a `from` must
+    /// address us (bare comparison). Anything else is a spoofed id.
+    Impersonal,
+    /// The reply must carry a `from` whose bare part matches this (already
+    /// bare) JID — the entity the request was addressed to. A resource part
+    /// is tolerated: entities may legitimately reply from the full JID they
+    /// were pinged at.
+    Bare(String),
+    /// The reply must carry a `from` exactly equal to this JID (no resource).
+    /// Used for MAM `fin` replies, where the archive is always the bare JID
+    /// that was queried and a resource-qualified sender would be a spoof.
+    Exact(String),
+}
+
 /// Registry of in-flight IQ requests awaiting a reply, keyed by stanza `id`.
 ///
-/// A caller (e.g. [`XmppClient::ping`]) inserts a [`oneshot::Sender`] before
-/// sending its request; the background reader task removes and fires it,
-/// handing over the raw reply stanza XML, when the matching
-/// `<iq type='result'>` or `<iq type='error'>` arrives. Callers that only need
-/// to know a reply came (e.g. ping) ignore the payload; those that need the
-/// response body (e.g. service discovery) parse it. The lock is only ever held
-/// for the brief, non-async insert/remove, so a [`std::sync::Mutex`] is
-/// sufficient.
-pub(crate) type PendingIqs = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
+/// A caller (e.g. [`XmppClient::ping`]) inserts a [`PendingIq`] before
+/// sending its request; the background reader task removes and fires its
+/// channel, handing over the raw reply stanza XML, when the matching
+/// `<iq type='result'>` or `<iq type='error'>` arrives *from the expected
+/// source*. Callers that only need to know a reply came (e.g. ping) ignore
+/// the payload; those that need the response body (e.g. service discovery)
+/// parse it. The lock is only ever held for the brief, non-async
+/// insert/remove, so a [`std::sync::Mutex`] is sufficient.
+pub(crate) type PendingIqs = Arc<Mutex<HashMap<String, PendingIq>>>;
+
+impl PendingIqSource
+{
+    /// Whether an IQ reply with this `from` attribute may complete a request
+    /// registered with this source, for a client whose own bare JID is
+    /// `own_bare`.
+    pub(crate) fn accepts(&self, from: Option<&str>, own_bare: &str) -> bool
+    {
+        return match self
+        {
+            PendingIqSource::Impersonal =>
+                match from
+                {
+                    None => true,
+                    // A from on an impersonal reply is tolerated only when it
+                    // addresses us; anything else means the id was spoofed.
+                    Some(f) => crate::bare_jid(f) == own_bare,
+                },
+            PendingIqSource::Bare(expected) =>
+            {
+                return matches!(from, Some(f) if crate::bare_jid(f) == expected);
+            }
+            PendingIqSource::Exact(expected) =>
+            {
+                return matches!(from, Some(f) if f == expected);
+            }
+        };
+    }
+}
 
 /// An event emitted by an [`XmppClient`] over its event channel.
 ///
@@ -292,8 +359,16 @@ pub struct MamArchivedMessage
     /// messages, `groupchat` for MUC messages).
     pub message_type: Option<String>,
     /// The archived message body.
+    ///
+    /// When the archived message carries several `<body/>` language
+    /// alternatives (RFC 6121 §8.5.2.2.1), this is the one with no specific
+    /// `xml:lang` (the sender's default), or the first alternative if the
+    /// sender always tags a language. All alternatives remain parsed on the
+    /// underlying stanza, so nothing multilingual is silently dropped.
     pub body: Option<String>,
-    /// The archived message's subject (relevant for MUC subject changes).
+    /// The archived message's subject (relevant for MUC subject changes);
+    /// selected like [`body`](Self::body) when several language alternatives
+    /// are present.
     pub subject: Option<String>,
     /// When the message was originally sent or received, from the XEP-0203
     /// delay in the forwarded wrapper.
@@ -330,13 +405,25 @@ impl From<stanza::mam::MamResultMessage> for MamArchivedMessage
             to: message.and_then(|m| m.to.clone()),
             message_id: message.and_then(|m| m.id.clone()),
             message_type: message.and_then(|m| m.message_type.clone()),
-            body: message.and_then(|m| m.body.clone()),
-            subject: message.and_then(|m| m.subject.clone()),
+            body: message.and_then(|m| select_language_text(&m.body)),
+            subject: message.and_then(|m| select_language_text(&m.subject)),
             delay: delay.map(Into::into),
             stanza_id: message.and_then(|m| m.stanza_id.clone())
                 .map(|s| MamStanzaId { by: s.by, id: s.id }),
         };
     }
+}
+
+/// Select the text of a possibly repeated `<body/>`/`<subject/>` sequence
+/// (RFC 6121 §8.5.2.2.1) when no user language preference is known: prefer
+/// the version with no specific `xml:lang` (the sender's default), falling
+/// back to the first alternative.
+fn select_language_text(texts: &[stanza::mam::MamText]) -> Option<String>
+{
+    return texts.iter()
+        .find(|t| t.lang.is_none())
+        .or_else(|| texts.first())
+        .map(|t| t.text.clone());
 }
 
 /// The final reply to a [`XmppClient::mam_query`], summarising the returned
@@ -521,26 +608,40 @@ impl MamQueryHandle
     ///
     /// This does not consume the results already delivered (they stay
     /// available via [`next_message`](Self::next_message)), but it can only
-    /// succeed once: a second call reports the query as already finished.
+    /// succeed once: a successful call consumes the closing reply, and any
+    /// further call reports the query as already finished.
+    ///
+    /// A call that times out is different: it does not abandon the query, so
+    /// `finish` may simply be called again with the same or a longer deadline
+    /// — useful when a slow archive eventually produces the closing reply.
     ///
     /// Returns [`XmppError::Protocol`] if the archive replied with an IQ
     /// error (e.g. `item-not-found` for an unknown UID in an extended
     /// filter, or `forbidden` for an archive this account may not read),
     /// [`XmppError::Timeout`] if no reply arrives within `timeout`, or
     /// [`XmppError::Disconnected`] if the connection drops while waiting.
+    /// An error reply is consumed like a success: after an IQ error the
+    /// query is finished and further calls report it as already finished.
     pub async fn finish(&mut self, timeout: Duration) -> Result<MamFin, XmppError>
     {
-        let Some(fin) = self.fin.take() else
+        if self.fin.is_none()
         {
             return Err(XmppError::Protocol("MAM query already finished".to_string()));
-        };
+        }
 
-        let reply = match tokio::time::timeout(timeout, fin).await
+        // Wait on the receiver without consuming it: a timeout must not
+        // strand the query, so the receiver stays in place and this call can
+        // be retried (with the late reply still deliverable once it arrives).
+        let reply = match tokio::time::timeout(timeout, self.fin.as_mut().unwrap()).await
         {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => return Err(XmppError::Disconnected),
             Err(_) => return Err(XmppError::Timeout("MAM query did not complete".to_string())),
         };
+
+        // A reply (result or error) was handed over: consume the receiver so
+        // a second call reports the query as already finished.
+        self.fin = None;
 
         let result = stanza::mam::MamFinResult::from_xml(&reply).map_err(XmppError::Parse)?;
         if result.iq_type == "error"
@@ -553,12 +654,19 @@ impl MamQueryHandle
     }
 }
 
-/// The sending half of one open MAM query: the bare JID of the archive the
-/// results are expected to come from (for the §8.2 source check) and the
-/// channel they are delivered on.
+/// The sending half of one open MAM query: the source check for its results
+/// (§8.2) and the channel they are delivered on.
 pub(crate) struct MamQuerySink
 {
+    /// The exact JID results must come from: the bare JID of the archive that
+    /// was queried. A `from` with a resource (e.g. a MUC-reflected stanza from
+    /// `room@service/nick`) or any other JID does not match and must be
+    /// disregarded.
     pub(crate) archive: String,
+    /// Whether the query targeted the implicit own archive (`to = None`),
+    /// whose results are sent impersonally and may therefore omit `from`.
+    /// Results for any explicitly queried archive must carry a `from`.
+    pub(crate) own_archive: bool,
     pub(crate) tx: mpsc::UnboundedSender<MamArchivedMessage>,
 }
 
@@ -925,6 +1033,10 @@ impl XmppClient
         let mam_queries: PendingMamQueries = Arc::new(Mutex::new(HashMap::new()));
         let mam_queries_loop = mam_queries.clone();
 
+        // The reader task validates IQ reply sources; replies from our own
+        // account arrive impersonally, so it needs our bare JID for that.
+        let own_bare = bare_jid(&bound_jid).to_string();
+
         let task = tokio::spawn(async move
         {
             let mut framer = XmlFramer::new_opened();
@@ -938,7 +1050,7 @@ impl XmppClient
                 while let Some(stanza_xml) = framer.try_next()
                 {
                     log::debug!("Received stanza: {}", stanza_xml);
-                    xmpp::process_stanza(&stanza_xml, &event_tx_loop, &mut pending_joins, &mut pending_messages, &mut joined_rooms, &pending_iqs_loop, &writer_loop, &local_disco_loop, &sm_state_loop, &mam_queries_loop).await;
+                    xmpp::process_stanza(&stanza_xml, &event_tx_loop, &mut pending_joins, &mut pending_messages, &mut joined_rooms, &pending_iqs_loop, &writer_loop, &local_disco_loop, &sm_state_loop, &mam_queries_loop, &own_bare).await;
                 }
 
                 // Collect data.
@@ -965,6 +1077,14 @@ impl XmppClient
                     }
                 }
             }
+
+            // The connection is gone: release everything still waiting on it.
+            // Dropping the registered senders closes each MAM query's result
+            // channel once its buffered results drain (so a next_message()
+            // drain loop yields None), and makes finish() and request_iq
+            // waiters report Disconnected instead of hanging or burning
+            // through their timeout.
+            xmpp::release_pending(&pending_iqs_loop, &mam_queries_loop);
         });
 
         let _ = event_tx.send(XmppEvent::Connected).await;
@@ -1042,7 +1162,7 @@ impl XmppClient
         let start = std::time::Instant::now();
         // Any reply (result or error) proves the peer is reachable; the body is
         // irrelevant for a ping, so the reply XML is discarded.
-        self.request_iq(&id, &request, timeout).await?;
+        self.request_iq(&id, &request, to, timeout).await?;
         return Ok(start.elapsed());
     }
 
@@ -1068,7 +1188,7 @@ impl XmppClient
             node.map(|s| s.to_string()),
         );
 
-        let reply = self.request_iq(&id, &request, timeout).await?;
+        let reply = self.request_iq(&id, &request, to, timeout).await?;
         let result = stanza::disco::DiscoInfoResult::from_xml(&reply).map_err(XmppError::Parse)?;
 
         // An error reply commonly echoes an empty `<query/>`, so detect failure
@@ -1110,7 +1230,7 @@ impl XmppClient
             node.map(|s| s.to_string()),
         );
 
-        let reply = self.request_iq(&id, &request, timeout).await?;
+        let reply = self.request_iq(&id, &request, to, timeout).await?;
         let result = stanza::disco::DiscoItemsResult::from_xml(&reply).map_err(XmppError::Parse)?;
 
         // An error reply commonly echoes an empty `<query/>`, so detect failure
@@ -1146,9 +1266,14 @@ impl XmppClient
     /// [`next_message`](MamQueryHandle::next_message) and carries the final
     /// page summary via [`finish`](MamQueryHandle::finish). Results go to the
     /// handle rather than the main event channel, so a large page cannot
-    /// block (or be lost among) ordinary events. Results whose source does
-    /// not match the queried archive are disregarded, as XEP-0313 §8.2
-    /// requires; results for unknown queryids are also disregarded.
+    /// block (or be lost among) ordinary events.
+    ///
+    /// Both results and the closing reply must come from the archive that
+    /// was queried — matched against its exact bare JID, so a
+    /// resource-qualified sender (or any other JID) is disregarded, as
+    /// XEP-0313 §8.2 requires. The one exception is the implicit own archive
+    /// (`to = None`), which answers impersonally and may omit the `from`
+    /// attribute. Results for unknown queryids are also disregarded.
     ///
     /// A failing query is reported by `finish`: the archive may reply with
     /// `item-not-found` (an unknown UID in an extended filter), `forbidden`
@@ -1169,16 +1294,29 @@ impl XmppClient
             Some(to) => bare_jid(to).to_string(),
             None => bare_jid(&self.bound_jid).to_string(),
         };
+        // Only the implicit own archive is answered impersonally; a MUC or
+        // other explicitly queried archive sends from its own bare JID.
+        let own_archive = to.is_none();
 
         let (result_tx, result_rx) = mpsc::unbounded_channel();
         let (fin_tx, fin_rx) = oneshot::channel();
 
         // Register both before writing the query so no result can arrive to a
-        // reader that does not expect it.
-        self.pending_iqs.lock().unwrap().insert(id.clone(), fin_tx);
+        // reader that does not expect it. The fin reply must come from the
+        // archive itself: an IQ reply from any other source (even with the
+        // right id) must not be able to close the query.
+        let fin_source = if own_archive
+        {
+            PendingIqSource::Impersonal
+        }
+        else
+        {
+            PendingIqSource::Exact(archive.clone())
+        };
+        self.pending_iqs.lock().unwrap().insert(id.clone(), PendingIq { source: fin_source, tx: fin_tx });
         self.mam_queries.lock().unwrap().insert(
             id.clone(),
-            MamQuerySink { archive, tx: result_tx },
+            MamQuerySink { archive, own_archive, tx: result_tx },
         );
 
         let request = stanza::mam::MamQueryRequest::new(
@@ -1243,7 +1381,7 @@ impl XmppClient
         let id = self.next_iq_id("mamform");
         let request = stanza::mam::MamFormRequest::new(id.clone(), to.map(|s| s.to_string()));
 
-        let reply = self.request_iq(&id, &request, timeout).await?;
+        let reply = self.request_iq(&id, &request, to, timeout).await?;
         let result = stanza::mam::MamFieldsResult::from_xml(&reply).map_err(XmppError::Parse)?;
 
         if result.iq_type == "error"
@@ -1275,7 +1413,7 @@ impl XmppClient
         let id = self.next_iq_id("mammeta");
         let request = stanza::mam::MamMetadataRequest::new(id.clone(), to.map(|s| s.to_string()));
 
-        let reply = self.request_iq(&id, &request, timeout).await?;
+        let reply = self.request_iq(&id, &request, to, timeout).await?;
         let result = stanza::mam::MamMetadataResult::from_xml(&reply).map_err(XmppError::Parse)?;
 
         if result.iq_type == "error"
@@ -1449,13 +1587,31 @@ impl XmppClient
     /// Send an IQ `request` already carrying stanza `id`, then wait for the
     /// matching reply and return its raw XML.
     ///
+    /// `expected_from` is the entity the request was addressed to, or `None`
+    /// for our own account/server, whose replies are impersonal. The
+    /// pending-reply entry records this so the reader can reject a reply from
+    /// any other source — stanza ids are predictable, so an id alone proves
+    /// nothing about who sent the reply.
+    ///
     /// The pending-reply entry is registered before the request is written so
     /// the reader task can never deliver the reply before this call is ready
     /// for it, and is removed again if the write fails or the wait times out.
-    async fn request_iq(&mut self, id: &str, request: &dyn Stanza, timeout: Duration) -> Result<String, XmppError>
+    async fn request_iq(&mut self, id: &str, request: &dyn Stanza, expected_from: Option<&str>, timeout: Duration) -> Result<String, XmppError>
     {
+        // Resolve the reply-source rule up front: our own bare JID answers
+        // impersonally even when the request named it, so treat that like a
+        // no-`to` request. Discovering e.g. `disco#info` from our own account
+        // must not be treated as an unverifiable source.
+        let source = match expected_from
+        {
+            Some(to) if bare_jid(to) != bare_jid(&self.bound_jid) =>
+            {
+                PendingIqSource::Bare(bare_jid(to).to_string())
+            }
+            _ => PendingIqSource::Impersonal,
+        };
         let (tx, rx) = oneshot::channel();
-        self.pending_iqs.lock().unwrap().insert(id.to_string(), tx);
+        self.pending_iqs.lock().unwrap().insert(id.to_string(), PendingIq { source, tx });
 
         if let Err(e) = self.send_stanza(&request.as_bytes()).await
         {
@@ -1573,5 +1729,98 @@ mod tests
 
         // Not yet reached across the wrap boundary.
         assert!(!ack_reached(u32::MAX, 2));
+    }
+
+    #[tokio::test]
+    async fn finish_is_retryable_after_timeout()
+    {
+        let (_result_tx, result_rx) = mpsc::unbounded_channel();
+        let (fin_tx, fin_rx) = oneshot::channel();
+        let mut handle = MamQueryHandle
+        {
+            queryid: "mam_t".to_string(),
+            results: result_rx,
+            fin: Some(fin_rx),
+        };
+
+        // No reply in time: the query is not abandoned, the caller may simply
+        // call again.
+        assert!(matches!(
+            handle.finish(Duration::from_millis(20)).await,
+            Err(XmppError::Timeout(_))
+        ));
+
+        // The archive is slow but eventually supplies the closing reply.
+        fin_tx.send("<iq type='result' id='mam_t'>\
+            <fin xmlns='urn:xmpp:mam:2' complete='true'/></iq>".to_string())
+            .unwrap();
+        let page = handle.finish(Duration::from_secs(1)).await.unwrap();
+        assert!(page.complete);
+
+        // Having succeeded once, the query reports itself as finished.
+        assert!(matches!(
+            handle.finish(Duration::from_secs(1)).await,
+            Err(XmppError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn release_pending_disconnects_waiters_and_closes_streams()
+    {
+        let pending_iqs: PendingIqs = Arc::new(Mutex::new(HashMap::new()));
+        let mam_queries: PendingMamQueries = Arc::new(Mutex::new(HashMap::new()));
+
+        let (iq_tx, mut iq_rx) = oneshot::channel();
+        pending_iqs.lock().unwrap().insert(
+            "iq_1".to_string(),
+            PendingIq { source: PendingIqSource::Impersonal, tx: iq_tx },
+        );
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        mam_queries.lock().unwrap().insert(
+            "mam_1".to_string(),
+            MamQuerySink { archive: "coven@chat.shakespeare.lit".to_string(), own_archive: false, tx: result_tx },
+        );
+
+        // The reader task ending calls this: both registries are dropped, so
+        // buffered results drain (try_recv → Disconnected after Empty) and
+        // IQ waiters observe the connection loss instead of hanging.
+        xmpp::release_pending(&pending_iqs, &mam_queries);
+
+        assert!(matches!(
+            iq_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            result_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(pending_iqs.lock().unwrap().is_empty());
+        assert!(mam_queries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn archived_message_selects_body_by_language_rules()
+    {
+        // A default body with tag-alternatives: the sender's default (no
+        // xml:lang) is selected.
+        let xml = "<message><result xmlns='urn:xmpp:mam:2' queryid='q1' id='1'>\
+            <forwarded xmlns='urn:xmpp:forward:0'>\
+            <message xmlns='jabber:client'>\
+            <body xml:lang='de'>Hallo</body>\
+            <body>Hello</body>\
+            <body xml:lang='en'>Hello there</body>\
+            </message></forwarded></result></message>";
+        let archived: MamArchivedMessage = stanza::mam::MamResultMessage::from_xml(xml).unwrap().into();
+        assert_eq!(archived.body.as_deref(), Some("Hello"));
+
+        // Only tagged languages: the first alternative is selected.
+        let xml = "<message><result xmlns='urn:xmpp:mam:2' queryid='q1' id='2'>\
+            <forwarded xmlns='urn:xmpp:forward:0'>\
+            <message xmlns='jabber:client'>\
+            <body xml:lang='de'>Hallo</body>\
+            <body xml:lang='en'>Hello</body>\
+            </message></forwarded></result></message>";
+        let archived: MamArchivedMessage = stanza::mam::MamResultMessage::from_xml(xml).unwrap().into();
+        assert_eq!(archived.body.as_deref(), Some("Hallo"));
     }
 }
