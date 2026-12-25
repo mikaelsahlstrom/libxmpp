@@ -4,6 +4,7 @@ use std::collections::{ HashMap, HashSet };
 use crate::PendingIqs;
 
 use quick_xml::Reader;
+use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 
 use crate::{ XmppEvent, RoomMember, LocalDiscoState, SharedWriter, SharedSmState, PendingMamQueries };
@@ -341,7 +342,7 @@ fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>, Optio
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) =>
             {
                 let local = e.local_name();
-                let name = std::str::from_utf8(local.as_ref()).ok()?.to_string();
+                let name = local.as_ref().to_string();
 
                 let mut stanza_type = None;
                 let mut id = None;
@@ -350,9 +351,9 @@ fn peek_root(xml: &str) -> Option<(String, Option<String>, Option<String>, Optio
                 {
                     match attr.key.local_name().as_ref()
                     {
-                        b"type" => stanza_type = attr.unescape_value().ok().map(|v| v.to_string()),
-                        b"id" => id = attr.unescape_value().ok().map(|v| v.to_string()),
-                        b"from" => from = attr.unescape_value().ok().map(|v| v.to_string()),
+                        "type" => stanza_type = attr.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_string()),
+                        "id" => id = attr.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_string()),
+                        "from" => from = attr.normalized_value(XmlVersion::Explicit1_0).ok().map(|v| v.to_string()),
                         _ => {}
                     }
                 }

@@ -249,14 +249,14 @@ fn extract_element_text(xml: &str, element: &str) -> Result<String, String>
         {
             Ok(Event::Start(e)) =>
             {
-                if e.local_name().as_ref() == element.as_bytes()
+                if e.local_name().as_ref() == element
                 {
                     in_element = true;
                 }
             }
             Ok(Event::Text(e)) if in_element =>
             {
-                return Ok(e.decode().map_err(|e| e.to_string())?.to_string());
+                return Ok(e.to_string());
             }
             Ok(Event::End(_)) if in_element =>
             {
@@ -264,7 +264,7 @@ fn extract_element_text(xml: &str, element: &str) -> Result<String, String>
             }
             Ok(Event::Empty(e)) =>
             {
-                if e.local_name().as_ref() == element.as_bytes()
+                if e.local_name().as_ref() == element
                 {
                     return Ok(String::new());
                 }

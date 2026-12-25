@@ -212,6 +212,7 @@ impl PresenceErrorStanza
     pub fn from_xml(xml: &str) -> Result<Self, String>
     {
         use quick_xml::Reader;
+        use quick_xml::XmlVersion;
         use quick_xml::events::Event;
 
         let mut reader = Reader::from_str(xml);
@@ -231,16 +232,16 @@ impl PresenceErrorStanza
                 Event::Start(ref e) | Event::Empty(ref e) =>
                 {
                     let local = e.local_name();
-                    let tag = std::str::from_utf8(local.as_ref()).unwrap_or("");
+                    let tag = local.as_ref();
                     match tag
                     {
                         "presence" =>
                         {
                             for attr in e.attributes().flatten()
                             {
-                                if attr.key.local_name().as_ref() == b"from"
+                                if attr.key.local_name().as_ref() == "from"
                                 {
-                                    from = attr.unescape_value()
+                                    from = attr.normalized_value(XmlVersion::Explicit1_0)
                                         .map(|v| v.to_string())
                                         .unwrap_or_default();
                                 }
@@ -251,9 +252,9 @@ impl PresenceErrorStanza
                             in_error = true;
                             for attr in e.attributes().flatten()
                             {
-                                if attr.key.local_name().as_ref() == b"type"
+                                if attr.key.local_name().as_ref() == "type"
                                 {
-                                    error_type = attr.unescape_value()
+                                    error_type = attr.normalized_value(XmlVersion::Explicit1_0)
                                         .map(|v| v.to_string())
                                         .unwrap_or_default();
                                 }
@@ -269,13 +270,13 @@ impl PresenceErrorStanza
                 }
                 Event::Text(e) if in_text =>
                 {
-                    text = std::str::from_utf8(e.as_ref()).ok().map(|s| s.to_string());
+                    text = Some(e.to_string());
                     in_text = false;
                 }
                 Event::End(ref e) =>
                 {
                     let local = e.local_name();
-                    let tag = std::str::from_utf8(local.as_ref()).unwrap_or("");
+                    let tag = local.as_ref();
                     match tag
                     {
                         "error" => in_error = false,
