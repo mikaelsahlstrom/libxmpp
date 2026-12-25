@@ -8,6 +8,7 @@ pub mod disco;
 pub mod sm;
 pub mod caps;
 pub mod delay;
+pub mod mam;
 
 pub trait Stanza
 {

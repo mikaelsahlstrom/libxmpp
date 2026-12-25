@@ -24,6 +24,10 @@ An async XMPP client library for Rust, built on Tokio.
   messages — MUC history replay, offline messages — and surfacing its stamp,
   originating entity, and reason as the `delay` field of `RoomMessage` and
   `DirectMessage` events)
+- XEP-0313 message archive management (querying a user's or MUC room's
+  archive with JID and time-range filters — plus the `#extended` UID filters,
+  flipped pages, and archive metadata where advertised — with RSM paging, and
+  results delivered on a dedicated query stream)
 
 ## Public API
 
@@ -42,6 +46,17 @@ The crate exposes these top-level items:
 - [`Delay`](src/lib.rs) — XEP-0203 delayed-delivery information
   (stamp, originating entity, and reason) attached to a `RoomMessage`
   or `DirectMessage` that was stored and delivered later.
+- [`MamQueryParams`](src/lib.rs), [`MamPage`](src/lib.rs) and
+  [`MamPageBefore`](src/lib.rs) — filters and RSM paging for a
+  XEP-0313 archive query.
+- [`MamQueryHandle`](src/lib.rs), [`MamArchivedMessage`](src/lib.rs)
+  and [`MamFin`](src/lib.rs) — the stream of archived messages
+  returned by a MAM query and its closing page summary.
+- [`MamSupport`](src/lib.rs) and [`MamFormField`](src/lib.rs) — an
+  entity's advertised MAM features and the query form fields an
+  archive reports as supported.
+- [`MamArchiveMetadata`](src/lib.rs) and [`MamArchiveRange`](src/lib.rs)
+  — an archive's oldest and newest stored messages.
 
 `XmppClient` provides:
 
@@ -62,6 +77,10 @@ The crate exposes these top-level items:
 | `set_caps_node(node)` | Set the URI advertised as the `node` of the XEP-0115 entity-capabilities element. |
 | `caps_ver()` | The current XEP-0115 verification hash (`ver`) for the advertised capabilities. |
 | `send_presence()` | Broadcast available presence advertising the client's current entity capabilities (re-advertise after changing disco info or the caps node). |
+| `mam_query(to, params)` | Query a XEP-0313 message archive (the user's own archive when `to = None`, e.g. a MUC room's otherwise), returning a `MamQueryHandle` that yields `MamArchivedMessage`s and the final `MamFin` page summary. |
+| `mam_supported(to, timeout)` | Ask service discovery which MAM features an entity advertises, as a `MamSupport` (basic and `#extended`). |
+| `mam_supported_fields(to, timeout)` | Ask an archive which query form fields it supports. |
+| `mam_metadata(to, timeout)` | Ask an archive for the UIDs and timestamps of its oldest and newest messages (requires `#extended`). |
 | `is_stream_management_enabled()` | Whether XEP-0198 stream management was negotiated for this session. |
 | `request_ack(timeout)` | Request a stream-management acknowledgement and wait until the server confirms it has handled every stanza sent so far. |
 | `close()` | Shut down the reader task and close the socket. |
