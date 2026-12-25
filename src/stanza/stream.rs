@@ -1,5 +1,6 @@
 use super::Stanza;
 use quick_xml::Reader;
+use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use serde::Deserialize;
 
@@ -30,7 +31,7 @@ impl Stream
                 {
                     let name = e.name();
                     let local = name.local_name();
-                    if local.as_ref() == b"stream"
+                    if local.as_ref() == "stream"
                     {
                         let mut from = String::new();
                         let mut to = String::new();
@@ -40,9 +41,9 @@ impl Stream
                         {
                             match attr.key.local_name().as_ref()
                             {
-                                b"from" => from = attr.unescape_value().map_err(|e| e.to_string())?.to_string(),
-                                b"to" => to = attr.unescape_value().map_err(|e| e.to_string())?.to_string(),
-                                b"id" => id = Some(attr.unescape_value().map_err(|e| e.to_string())?.to_string()),
+                                "from" => from = attr.normalized_value(XmlVersion::Explicit1_0).map_err(|e| e.to_string())?.to_string(),
+                                "to" => to = attr.normalized_value(XmlVersion::Explicit1_0).map_err(|e| e.to_string())?.to_string(),
+                                "id" => id = Some(attr.normalized_value(XmlVersion::Explicit1_0).map_err(|e| e.to_string())?.to_string()),
                                 _ => {}
                             }
                         }

@@ -3,9 +3,8 @@ name = "libxmpp"
 description = "A small async XMPP client library built on Tokio"
 keywords = ["xmpp", "jabber", "chat", "messaging"]
 license = "MIT"
-homepage = "https://github.com/mikaelsahlstrom/libxmpp"
 repository = "https://github.com/mikaelsahlstrom/libxmpp"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 
 [lib]
@@ -13,17 +12,17 @@ name = "xmpp"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1.52.2", features = ["net", "io-util", "rt", "sync", "macros", "time"] }
-tokio-rustls = "0.26.4"
-webpki-roots = "1.0.7"
-log = "0.4.29"
-quick-xml = { version = "0.39.2", features = ["serialize"] }
-serde = { version = "1.0.228", features = ["derive"] }
-base64 = "0.22.1"
+tokio = { version = "1.55.0", features = ["net", "io-util", "rt", "sync", "macros", "time"] }
+tokio-rustls = "0.26.6"
+webpki-roots = "1.0.12"
+log = "0.4.35"
+quick-xml = { version = "0.43.0", features = ["serialize"] }
+serde = { version = "1.0.230", features = ["derive"] }
+base64 = "0.23.1"
 hmac = "0.13.0"
 sha1 = "0.11.0"
-sha2 = "0.11.0"
-rand = "0.10.1"
+sha2 = "0.11.3"
+rand = "0.10.5"
 
 [dev-dependencies]
-env_logger = "0.11.10"
+env_logger = "0.11.13"
